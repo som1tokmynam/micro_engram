@@ -17,6 +17,8 @@ class QLoRAPortArgs(BaseModel):
     qlora_port_unmask_global_layers: Optional[bool] = True
     # item 3: per-token loss over the whole step (Trainer gets num_items_in_batch).
     qlora_port_token_loss: Optional[bool] = True
+    # item 3 across GPUs (opt-in): per-token mean over all GPUs (Axolotl forces this off).
+    qlora_port_average_tokens_across_devices: Optional[bool] = False
     # item 6: a failing rank prints its traceback and exits instead of hanging in NCCL.
     qlora_port_fail_fast: Optional[bool] = True
     # Ricursive (remote code): packed rows on FlashAttention-2 varlen, documents isolated.

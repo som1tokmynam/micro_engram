@@ -239,6 +239,26 @@ def token_normalized_loss(trainer):
     return info
 
 
+def average_tokens_across_devices(trainer):
+    """Turn ``trainer.args.average_tokens_across_devices`` back on. Axolotl (``core/builders/base.py``,
+    since 2025-07) forces it to False whatever the config says, so each GPU divides its loss by
+    its OWN trained-token count and the gradients of the GPUs are then averaged: a GPU with few
+    trained tokens weighs as much as one with many. With it on, the Trainer all-gathers the count
+    once per step and scales the loss by the number of processes, so the step gradient is the
+    per-token mean over all GPUs. Read by the Trainer at every step, so setting it after the
+    trainer is built works. Returns a dict for the log."""
+    args = trainer.args
+    before = bool(getattr(args, "average_tokens_across_devices", False))
+    if not before:
+        try:
+            args.average_tokens_across_devices = True
+        except Exception:  # noqa: BLE001 - a frozen dataclass
+            object.__setattr__(args, "average_tokens_across_devices", True)
+    return {"before": before, "after": bool(args.average_tokens_across_devices),
+            "processes": getattr(getattr(trainer, "accelerator", None), "num_processes", "?"),
+            "model_accepts_loss_kwargs": bool(getattr(trainer, "model_accepts_loss_kwargs", False))}
+
+
 # ----------------------------------------------------------------------------- item 5: profiler
 def profiler_callback(step, output_dir, callback_base):
     """A ``TrainerCallback`` (``callback_base`` is transformers.TrainerCallback) that records

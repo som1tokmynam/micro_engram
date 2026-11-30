@@ -124,6 +124,9 @@ class QLoRAPortPlugin(BasePlugin):
             LOG.warning("[qlora_port] %s", "; ".join(done))
 
     def post_trainer_create(self, cfg, trainer):
+        if cfg.get("qlora_port_average_tokens_across_devices"):  # opt-in
+            LOG.warning("[qlora_port] average_tokens_across_devices: %s",
+                        patches.average_tokens_across_devices(trainer))
         if not _on(cfg, "qlora_port_token_loss"):
             return
         info = patches.token_normalized_loss(trainer)
