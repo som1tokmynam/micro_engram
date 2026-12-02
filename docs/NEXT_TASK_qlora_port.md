@@ -36,7 +36,7 @@ Recommended order: **5 → 1 → 3 → 2 → 4**. Profile first, then take the c
 Items 1, 2, 3, 5 and 6 are implemented as an Axolotl plugin, `micro_engram.axolotl_port`. See
 [axolotl_port.md](axolotl_port.md) for config keys and the GPU verification steps. They are
 CPU-tested (`test_axolotl_port.py`) but **not yet run on GPUs or on the owner's patched build**.
-Item 4 is still open.
+Item 4 is built as `qlora_port_vocab_parallel_head` (2026-12-02, opt-in, CPU-tested with real FSDP2; see axolotl_port.md). It uses separate FSDP units for embed/lm_head plus the vocab-parallel loss, instead of `ignored_params`.
 
 Found while porting:
 

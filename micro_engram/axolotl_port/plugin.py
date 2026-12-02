@@ -120,6 +120,16 @@ class QLoRAPortPlugin(BasePlugin):
             flash = _import_quiet("axolotl.monkeypatch.attention.flash_attn_d512")
             if flash is not None and patches.warn_on_kernel_failure(flash):
                 done.append("Triton kernel failures are logged")
+        # last: the vocab-parallel forward wraps whatever loss path the patches above installed
+        if cfg.get("qlora_port_vocab_parallel_head") and model is not None:  # opt-in
+            from . import vocab_parallel
+
+            if str(cfg.get("fsdp_version")) != "2":
+                LOG.warning("[qlora_port] qlora_port_vocab_parallel_head needs fsdp_version: 2; skipped")
+            elif vocab_parallel.register_head_units(model):
+                vocab_parallel.install_fully_shard_hook()
+                cls = vocab_parallel.patch_causal_lm(model)
+                done.append(f"vocab-parallel embed_tokens/lm_head (own FSDP units, loss in {cls})")
         if done:
             LOG.warning("[qlora_port] %s", "; ".join(done))
 

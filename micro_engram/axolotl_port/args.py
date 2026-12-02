@@ -34,3 +34,6 @@ class QLoRAPortArgs(BaseModel):
     qlora_port_fused_lora: Optional[bool] = True
     # Ricursive: RMSNorm (layer norms + per-head Q/K norms) as one fused Triton kernel (fwd + bwd).
     qlora_port_ricursive_fused_rmsnorm: Optional[bool] = True
+    # FSDP2: embed_tokens / lm_head as FSDP units of their own + vocab-parallel loss, so neither
+    # sits whole on every GPU for the step (opt-in; untied, frozen heads only).
+    qlora_port_vocab_parallel_head: Optional[bool] = False

@@ -162,6 +162,53 @@ elementwise work was ~30% of compute in the step profile.
   against fp32) and prints fwd+bwd timing. The interpreter truncates on bf16 stores, so the CPU
   bf16 bound is looser.
 
+## Vocab-parallel embed_tokens / lm_head (`qlora_port_vocab_parallel_head`, opt-in)
+
+Axolotl's FSDP2 loop shards the decoder layers, then the root. `embed_tokens` and `lm_head` land in
+the root unit, which stays gathered for the whole forward and backward. For Llama 3.3 70B that is
+2 × 128,256 × 8,192 bf16 = **4.2 GB whole on every GPU at the memory peak** (Ripple: 2.1 GB).
+
+With `qlora_port_vocab_parallel_head: true` (needs `fsdp_version: 2`; `micro_engram/axolotl_port/vocab_parallel.py`):
+- **Own FSDP units.** Just before Axolotl shards the root, `embed_tokens` and `lm_head` become FSDP
+  units of their own (`reshard_after_forward=True`, same mesh / mixed precision / offload). FSDP2
+  shards by rows, which is the vocab-parallel layout. Loading, including the staged 4-bit
+  distribution, fills them like any other parameter.
+- **Embedding:** gathered only around its own forward, at the start of the step when activations are
+  small.
+- **lm_head is never called, so never gathered.** A training forward with labels runs the base
+  model to its last hidden state, then the loss uses micro_engram's vocab-parallel cross-entropy
+  (`micro_engram/train/head.py`). Tokens go in chunks, logits only against this GPU's rows, small
+  all-reduces combine the results, and gradients are reduce-scattered back. Full logits and the full
+  head never exist. Each GPU's row shard is copied to the GPU once (frozen; ~0.35 GB for Llama 70B
+  on 6 GPUs).
+- **Same loss as the model's:** labels shifted per row, `-100` ignored, the final logit softcap if
+  the config has one, `sum / num_items_in_batch` or mean.
+- **Different token counts per rank** are padded to the same count, because every rank must run the
+  same chunks or NCCL deadlocks.
+- **Falls back to the model's forward** for eval, generation, requested logits, and a trainable
+  `lm_head`. Tied embeddings and non-1-D meshes (HSDP, CP) are not supported and are skipped with a
+  log line.
+- **Works on top of the other patches**, e.g. Ripple's varlen attention. CCE / Liger fused
+  cross-entropy are bypassed for the training loss and can stay enabled.
+
+Expected saving at the peak: the whole embed + lm_head minus one row shard, **~3.8 GB per GPU** for
+Llama 3.3 70B on 6 GPUs, ~1.8 GB for Ripple on 5.
+
+Startup log lines:
+- `[qlora_port] … vocab-parallel embed_tokens/lm_head (own FSDP units, loss in LlamaForCausalLM)`;
+- two `… is an FSDP unit of its own` lines per rank;
+- at the first step, `vocab-parallel loss active: <rows> of <V> vocab rows on this GPU`.
+
+Test: `python test_vocab_parallel.py` runs 3 CPU processes with real FSDP2 `fully_shard`:
+- a tiny untied Llama with an uneven vocab split and different token counts per rank;
+- one-chunk and multi-chunk runs;
+- with `RICURSIVE_MODEL_DIR`, also Ripple's model code with its patches.
+
+On every rank it checks that both are their own units, `lm_head` is never called, the loss equals
+the full-logits reference, and every gradient matches. Not testable here: Axolotl's staged 4-bit
+loading into the new units. The first GPU run shows it: the loss must still match without the
+switch.
+
 ## Use
 
 Install this repo in the Axolotl venv (`pip install -e /path/to/micro_engram`), then add to the
