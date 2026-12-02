@@ -259,6 +259,29 @@ def average_tokens_across_devices(trainer):
             "model_accepts_loss_kwargs": bool(getattr(trainer, "model_accepts_loss_kwargs", False))}
 
 
+# ----------------------------------------------------------------------------- LR: x factor per epoch
+def epoch_step_scheduler(optimizer, num_training_steps, warmup_steps, epochs, factor):
+    """Linear warmup from 0, then LR x ``factor ** epoch`` (epoch = step // steps_per_epoch, with
+    steps_per_epoch = num_training_steps / epochs). Same schedule as micro_engram.train's
+    ``micro_engram_lr_epoch_decay``. A LambdaLR: resuming restores the step, so the LR picks up
+    where it was."""
+    from torch.optim.lr_scheduler import LambdaLR
+
+    per_epoch = max(1, round(num_training_steps / max(float(epochs), 1e-9)))
+
+    def lr_lambda(step):
+        if warmup_steps and step < warmup_steps:
+            return step / warmup_steps
+        return factor ** (step // per_epoch)
+
+    sched = LambdaLR(optimizer, lr_lambda)
+    sched._me_per_epoch = per_epoch
+    LOG.warning("[qlora_port] LR schedule: warmup %d steps, then x%g at the start of each epoch "
+                "(steps %s), %d steps per epoch", warmup_steps, factor,
+                list(range(per_epoch, num_training_steps, per_epoch)), per_epoch)
+    return sched
+
+
 # ----------------------------------------------------------------------------- item 5: profiler
 def profiler_callback(step, output_dir, callback_base):
     """A ``TrainerCallback`` (``callback_base`` is transformers.TrainerCallback) that records

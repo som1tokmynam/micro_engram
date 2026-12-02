@@ -19,6 +19,9 @@ class QLoRAPortArgs(BaseModel):
     qlora_port_token_loss: Optional[bool] = True
     # item 3 across GPUs (opt-in): per-token mean over all GPUs (Axolotl forces this off).
     qlora_port_average_tokens_across_devices: Optional[bool] = False
+    # LR schedule (opt-in): warmup, then LR x this factor at the start of every epoch (e.g. 0.5).
+    # Same as micro_engram.train's micro_engram_lr_epoch_decay; replaces lr_scheduler.
+    qlora_port_lr_epoch_decay: Optional[float] = None
     # item 6: a failing rank prints its traceback and exits instead of hanging in NCCL.
     qlora_port_fail_fast: Optional[bool] = True
     # Ricursive (remote code): packed rows on FlashAttention-2 varlen, documents isolated.

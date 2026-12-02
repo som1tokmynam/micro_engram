@@ -138,6 +138,17 @@ class QLoRAPortPlugin(BasePlugin):
             LOG.warning("[qlora_port] forward comes from %s: check it divides by num_items_in_batch",
                         info["forward_from"])
 
+    def create_lr_scheduler(self, cfg, trainer, optimizer, num_training_steps):
+        factor = cfg.get("qlora_port_lr_epoch_decay")
+        if not factor:
+            return None  # Axolotl's own lr_scheduler
+        if cfg.get("lr_scheduler") not in (None, "constant", "constant_with_warmup"):
+            LOG.warning("[qlora_port] qlora_port_lr_epoch_decay is set: lr_scheduler %r and its kwargs are ignored",
+                        cfg.get("lr_scheduler"))
+        warmup = trainer.args.get_warmup_steps(num_training_steps)
+        epochs = cfg.get("num_epochs") or trainer.args.num_train_epochs
+        return patches.epoch_step_scheduler(optimizer, num_training_steps, warmup, epochs, float(factor))
+
     def add_callbacks_post_trainer(self, cfg, trainer):
         step = cfg.get("qlora_port_profile_step")
         if not step:
