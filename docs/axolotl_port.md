@@ -209,6 +209,56 @@ the full-logits reference, and every gradient matches. Not testable here: Axolot
 loading into the new units. The first GPU run shows it: the loss must still match without the
 switch.
 
+## Training base parameters next to the LoRA (`qlora_port_train_embeddings`, `qlora_port_train_value_res_lambda`, opt-in)
+
+Why: Ripple re-injects the frozen token embeddings into every layer's values (value residual: `v_proj`
+input = `(1−σ(λ))·e + σ(λ)·n`). In the pretrained model the embedding's share is high in layer 6 (1.0)
+and in many late layers (43–79, up to 0.93). Training `value_res_lambda` (80 scalars) lets each layer
+re-weight that blend, and training the embeddings lets `e` itself move.
+
+```yaml
+qlora_port_vocab_parallel_head: true        # needed in practice: shards the trainable embedding
+qlora_port_train_embeddings: true           # input embeddings, fp32, own FSDP unit
+qlora_port_train_value_res_lambda: true     # Ricursive only
+embedding_lr: 5e-6                          # Axolotl's embedding group (any param named *embed_tokens*)
+lr_groups:
+  - name: value_res
+    modules: [value_res_lambda]
+    lr: 1.0e-3                              # at the LoRA LR, λ would move ~0.04 over a whole run
+weight_decay: 0.0                           # decay would pull every blend toward 50/50 (the plugin warns)
+```
+
+How it works (`micro_engram/axolotl_port/trainable.py`):
+- **Unfrozen after PEFT** (`post_lora_load`), before FSDP wrapping.
+  - `value_res_lambda` takes the LoRA weights' dtype: FSDP2 refuses a unit whose trainable
+    parameters mix dtypes, and λ sits in the same decoder layer as the LoRA.
+  - The embedding becomes fp32. Updates of embedding size vanish in bf16.
+- **The trainable embedding is its own FSDP unit** with the vocab-parallel head. Each GPU holds
+  1/world of the fp32 table, gradient and Adam state: ~1.4 GB per GPU for Ripple on 6 GPUs, or CPU
+  RAM with `offload_params`. The bf16 table is only gathered around the embedding's forward and
+  backward (start and end of the step). `lm_head` stays frozen (the vocab-parallel loss needs that).
+- **Optimizer and LR are Axolotl's.** Adam state is in the normal optimizer checkpoint.
+- **Values:** PEFT's adapter checkpoint excludes base parameters, so a callback writes each rank's
+  local shards to every `checkpoint-N/micro_engram_base_params.rank*.{safetensors,json}`, and to
+  `output_dir` at the end. It loads them back when training resumes. The log says
+  `trainable base params: N restored from …`, or loudly that nothing was found.
+- **After merging the LoRA**, write the trained values into the merged model:
+  `python -m micro_engram.axolotl_port.trainable <output_dir or checkpoint-N> <merged model folder>`.
+  It rewrites only the shards that hold them, in the shards' dtype.
+
+Startup log: `trainable base params: N tensors (value_res_lambda x80, embed_tokens), dtype …`.
+
+Test: `python test_trainable_base.py`. It runs 3 CPU processes with real FSDP2 and PEFT LoRA on a
+tiny Llama (embeddings) and, with `RICURSIVE_MODEL_DIR`, Ripple's code (embeddings +
+`value_res_lambda`). Against a single-process reference, it checks:
+- the embedding is its own trainable unit, and `lm_head` is never called;
+- every gradient matches, and so do the values after an AdamW step;
+- save → fresh sharded model → load is exact;
+- `apply_base_params` writes the values into a saved model.
+
+Not testable here: Axolotl's staged 4-bit loading with the dtype changes (λ / embedding cast on
+rank 0 before wrapping). The first GPU run shows it.
+
 ## Use
 
 Install this repo in the Axolotl venv (`pip install -e /path/to/micro_engram`), then add to the

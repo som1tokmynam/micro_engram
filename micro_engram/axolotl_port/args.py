@@ -37,3 +37,7 @@ class QLoRAPortArgs(BaseModel):
     # FSDP2: embed_tokens / lm_head as FSDP units of their own + vocab-parallel loss, so neither
     # sits whole on every GPU for the step (opt-in; untied, frozen heads only).
     qlora_port_vocab_parallel_head: Optional[bool] = False
+    # Ricursive: train the 80 value_res_lambda scalars (own LR via lr_groups, weight_decay 0).
+    qlora_port_train_value_res_lambda: Optional[bool] = False
+    # Train the input embeddings (fp32, sharded with qlora_port_vocab_parallel_head; LR: embedding_lr).
+    qlora_port_train_embeddings: Optional[bool] = False

@@ -40,6 +40,7 @@ LOG = logging.getLogger("micro_engram.axolotl_port")
 IGNORE = -100
 
 _TARGETS = weakref.WeakSet()  # modules to make FSDP units of their own
+_ROLE = weakref.WeakKeyDictionary()  # module -> "embed" | "head"
 _STATE = {"hook": False, "logged": False}
 CHUNK_TOKENS = 2048  # tokens per rank per loss chunk (tests lower it to exercise several chunks)
 
@@ -63,6 +64,8 @@ def register_head_units(model):
         return []
     _TARGETS.add(emb)
     _TARGETS.add(head)
+    _ROLE[emb] = "embed"
+    _ROLE[head] = "head"
     return ["embed_tokens", "lm_head"]
 
 
@@ -72,8 +75,9 @@ def _frozen(module):
 
 def install_fully_shard_hook():
     """Wrap ``torch.distributed.fsdp.fully_shard`` (idempotent): sharding a module that contains
-    registered targets first shards each frozen target as its own unit, with the same mesh /
-    mixed-precision / offload settings and ``reshard_after_forward=True``."""
+    registered targets first shards each target as its own unit, with the same mesh /
+    mixed-precision / offload settings and ``reshard_after_forward=True``. The embedding may be
+    trainable (its unit then also shards its gradient and optimizer state); lm_head must be frozen."""
     import torch.distributed.fsdp as fsdp_mod
 
     orig = fsdp_mod.fully_shard
@@ -87,9 +91,10 @@ def install_fully_shard_hook():
             inside = {id(m) for m in module.modules()}
             for t in list(_TARGETS):
                 if id(t) in inside and t is not module and not isinstance(t, FSDPModule):
-                    if not _frozen(t):
-                        LOG.warning("[qlora_port] vocab-parallel head: %s is trainable, left in the root "
-                                    "unit", type(t).__name__)
+                    if not _frozen(t) and _ROLE.get(t) == "head":
+                        # the vocab-parallel loss treats lm_head as a constant
+                        LOG.warning("[qlora_port] vocab-parallel head: lm_head is trainable, left in the root "
+                                    "unit (vocab-parallel loss off)")
                         continue
                     orig(t, **{**kwargs, "reshard_after_forward": True})
                     LOG.warning("[qlora_port] vocab-parallel head: %s is an FSDP unit of its own",

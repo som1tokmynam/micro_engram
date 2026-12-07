@@ -133,6 +133,32 @@ class QLoRAPortPlugin(BasePlugin):
         if done:
             LOG.warning("[qlora_port] %s", "; ".join(done))
 
+    def post_lora_load(self, cfg, model):
+        vr = bool(cfg.get("qlora_port_train_value_res_lambda"))
+        emb = bool(cfg.get("qlora_port_train_embeddings"))
+        if not (vr or emb):
+            return
+        from . import trainable
+
+        if vr and not _is_ricursive(_base_of(model)):
+            LOG.warning("[qlora_port] qlora_port_train_value_res_lambda: not a Ricursive model, ignored")
+            vr = False
+        names = trainable.unfreeze_base_params(model, value_res=vr, embeddings=emb)
+        dtypes = sorted({str(p.dtype) for n, p in model.named_parameters()
+                         if trainable.clean_name(n) in set(names)})
+        LOG.warning("[qlora_port] trainable base params: %d tensors (%s%s), dtype %s; saved with every checkpoint",
+                    len(names), "value_res_lambda x%d" % sum(n.endswith("value_res_lambda") for n in names) if vr else "",
+                    (", " if vr else "") + "embed_tokens" if emb else "", ", ".join(dtypes))
+        if vr and float(cfg.get("weight_decay") or 0) != 0:
+            LOG.warning("[qlora_port] weight_decay %s also applies to value_res_lambda and pulls every blend "
+                        "toward 50/50: set weight_decay: 0", cfg.get("weight_decay"))
+        if vr and not any("value_res_lambda" in m for g in (cfg.get("lr_groups") or []) for m in g.get("modules", [])):
+            LOG.warning("[qlora_port] value_res_lambda trains at the LoRA learning rate, where it barely moves: "
+                        "add an lr_groups entry with modules: [value_res_lambda] (e.g. lr: 1e-3)")
+        if emb and not cfg.get("qlora_port_vocab_parallel_head"):
+            LOG.warning("[qlora_port] qlora_port_train_embeddings without qlora_port_vocab_parallel_head: the "
+                        "fp32 embedding, its gradient and Adam state sit in the root FSDP unit")
+
     def post_trainer_create(self, cfg, trainer):
         if cfg.get("qlora_port_average_tokens_across_devices"):  # opt-in
             LOG.warning("[qlora_port] average_tokens_across_devices: %s",
@@ -160,12 +186,23 @@ class QLoRAPortPlugin(BasePlugin):
         return patches.epoch_step_scheduler(optimizer, num_training_steps, warmup, epochs, float(factor))
 
     def add_callbacks_post_trainer(self, cfg, trainer):
-        step = cfg.get("qlora_port_profile_step")
-        if not step:
-            return []
         from transformers import TrainerCallback
 
-        return [patches.profiler_callback(int(step), trainer.args.output_dir, TrainerCallback)]
+        out = []
+        step = cfg.get("qlora_port_profile_step")
+        if step:
+            out.append(patches.profiler_callback(int(step), trainer.args.output_dir, TrainerCallback))
+        if cfg.get("qlora_port_train_value_res_lambda") or cfg.get("qlora_port_train_embeddings"):
+            from . import trainable
+
+            out.append(trainable.callback(lambda: trainer.model, TrainerCallback))
+        return out
+
+
+def _base_of(model):
+    """The transformers model under a PEFT wrapper."""
+    get = getattr(model, "get_base_model", None)
+    return get() if callable(get) else model
 
 
 def _is_ricursive(model):
