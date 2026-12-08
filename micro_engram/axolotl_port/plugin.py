@@ -85,7 +85,7 @@ class QLoRAPortPlugin(BasePlugin):
                 done.append("fused LoRA scale+add (addmm) on " + ", ".join(names))
         if not cfg.get("gemma4_hybrid_attn_impl"):
             if (_on(cfg, "qlora_port_dynamic_packing") or _on(cfg, "qlora_port_unmask_global_layers")) \
-                    and not _is_ricursive(model):
+                    and _is_gemma4(model):
                 LOG.warning("[qlora_port] gemma4_hybrid_attn_impl is off: the global-layer fixes (items 1-2) "
                             "need it and are skipped")
         else:
@@ -203,6 +203,11 @@ def _base_of(model):
     """The transformers model under a PEFT wrapper."""
     get = getattr(model, "get_base_model", None)
     return get() if callable(get) else model
+
+
+def _is_gemma4(model):
+    mt = str(getattr(getattr(model, "config", None), "model_type", "") or "")
+    return mt.startswith("gemma4")
 
 
 def _is_ricursive(model):
