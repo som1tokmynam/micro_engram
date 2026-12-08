@@ -343,14 +343,37 @@ def test_profiler():
 # ----------------------------------------------------------------------------- 5. fail fast
 def test_fail_fast():
     # logging goes to stdout here, like a launcher that only shows the workers' log records
-    code = ("import sys, logging; sys.path.insert(0, %r); logging.basicConfig(stream=sys.stdout); "
-            "from micro_engram.axolotl_port import patches; "
-            "assert patches.install_fail_fast(); raise RuntimeError('boom')") % ROOT
+    # a forked worker (like a DataLoader worker) that would outlive os._exit and keep the GPU memory
+    code = ("import sys, os, time, logging, multiprocessing as mp; sys.path.insert(0, %r); "
+            "logging.basicConfig(stream=sys.stdout)\n"
+            "from micro_engram.axolotl_port import patches\n"
+            "def work(): time.sleep(60)\n"
+            "if __name__ == '__main__':\n"
+            "    w = mp.get_context('fork').Process(target=work); w.start()\n"
+            "    open(os.environ['QLORA_PORT_FAIL_DIR'] + '/worker.pid', 'w').write(str(w.pid))\n"
+            "    assert patches.install_fail_fast(); raise RuntimeError('boom')\n") % ROOT
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, "WORLD_SIZE": "2", "RANK": "1", "QLORA_PORT_FAIL_DIR": d}
-        p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+        script = os.path.join(d, "fail.py")
+        open(script, "w").write(code)
+        p = subprocess.run([sys.executable, script], env=env, capture_output=True, text=True, timeout=120)
         path = os.path.join(d, "qlora_port_rank1.err")
         written = open(path).read() if os.path.exists(path) else ""
+        wpid = int(open(os.path.join(d, "worker.pid")).read())
+    import time
+
+    def alive(pid):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    for _ in range(20):
+        if not alive(wpid):
+            break
+        time.sleep(0.1)
+    check("fail fast: the rank's forked workers are killed too (they'd keep its GPU memory)", not alive(wpid), wpid)
     check("fail fast: exit code 1 with the traceback and rank on stderr", p.returncode == 1 and "rank 1 FAILED" in p.stderr
           and "RuntimeError: boom" in p.stderr, (p.returncode, p.stderr[-500:]))
     check("fail fast: the traceback also goes through logging (seen when raw stderr isn't)",

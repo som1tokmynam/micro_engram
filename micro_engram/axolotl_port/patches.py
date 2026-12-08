@@ -329,6 +329,48 @@ def profiler_callback(step, output_dir, callback_base):
 
 
 # ----------------------------------------------------------------------------- item 6: fail fast
+def _children(pid):
+    """Direct child PIDs of ``pid`` (Linux /proc)."""
+    out = []
+    try:
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    stat = f.read()
+                # field 4 (ppid) comes after the ")" closing the command name, which may contain spaces
+                if int(stat.rsplit(")", 1)[1].split()[1]) == pid:
+                    out.append(int(d))
+            except (OSError, ValueError, IndexError):
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def _kill_children():
+    """SIGKILL this process's descendants (DataLoader / dataset workers). They are forked after CUDA
+    started, so they hold copies of its /dev/nvidia* descriptors: left alive after os._exit (which
+    skips the normal cleanup that stops them), they keep the dead rank's GPU memory allocated."""
+    import signal
+
+    try:
+        todo, seen = [os.getpid()], set()
+        while todo:
+            for c in _children(todo.pop()):
+                if c not in seen:
+                    seen.add(c)
+                    todo.append(c)
+        for c in seen:
+            try:
+                os.kill(c, signal.SIGKILL)
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001 - never block the exit
+        pass
+
+
 def fail_dir():
     """Where fail-fast writes each failing rank's traceback (QLORA_PORT_FAIL_DIR, default /tmp)."""
     return os.environ.get("QLORA_PORT_FAIL_DIR") or "/tmp"
@@ -377,6 +419,7 @@ def install_fail_fast():
                 pass
             print("\n" + text, file=sys.stderr, flush=True)
         finally:
+            _kill_children()
             os._exit(1)
 
     hook._me_fail_fast = True
