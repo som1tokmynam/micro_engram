@@ -342,12 +342,20 @@ def test_profiler():
 
 # ----------------------------------------------------------------------------- 5. fail fast
 def test_fail_fast():
-    code = ("import sys; sys.path.insert(0, %r); from micro_engram.axolotl_port import patches; "
+    # logging goes to stdout here, like a launcher that only shows the workers' log records
+    code = ("import sys, logging; sys.path.insert(0, %r); logging.basicConfig(stream=sys.stdout); "
+            "from micro_engram.axolotl_port import patches; "
             "assert patches.install_fail_fast(); raise RuntimeError('boom')") % ROOT
-    env = {**os.environ, "WORLD_SIZE": "2", "RANK": "1"}
-    p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
-    check("fail fast: exit code 1 with the traceback and rank", p.returncode == 1 and "rank 1 FAILED" in p.stderr
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "WORLD_SIZE": "2", "RANK": "1", "QLORA_PORT_FAIL_DIR": d}
+        p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+        path = os.path.join(d, "qlora_port_rank1.err")
+        written = open(path).read() if os.path.exists(path) else ""
+    check("fail fast: exit code 1 with the traceback and rank on stderr", p.returncode == 1 and "rank 1 FAILED" in p.stderr
           and "RuntimeError: boom" in p.stderr, (p.returncode, p.stderr[-500:]))
+    check("fail fast: the traceback also goes through logging (seen when raw stderr isn't)",
+          "rank 1 FAILED" in p.stdout and "RuntimeError: boom" in p.stdout, p.stdout[-500:])
+    check("fail fast: and to <QLORA_PORT_FAIL_DIR>/qlora_port_rank1.err", "RuntimeError: boom" in written, written[-300:])
     check("fail fast: off in a single-process run", not patches.install_fail_fast())
 
 

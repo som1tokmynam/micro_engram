@@ -329,6 +329,11 @@ def profiler_callback(step, output_dir, callback_base):
 
 
 # ----------------------------------------------------------------------------- item 6: fail fast
+def fail_dir():
+    """Where fail-fast writes each failing rank's traceback (QLORA_PORT_FAIL_DIR, default /tmp)."""
+    return os.environ.get("QLORA_PORT_FAIL_DIR") or "/tmp"
+
+
 def install_fail_fast():
     """On an uncaught exception, print the traceback and this GPU's memory NOW and ``os._exit(1)``,
     so torchrun stops the other ranks. Otherwise interpreter shutdown (process-group teardown) waits
@@ -345,15 +350,32 @@ def install_fail_fast():
 
         rank = os.environ.get("RANK", "?")
         try:
-            print(f"\n[qlora_port] rank {rank} FAILED:", file=sys.stderr, flush=True)
-            traceback.print_exception(etype, value, tb)
-            sys.stderr.flush()
-            import torch
+            text = f"[qlora_port] rank {rank} FAILED:\n" + "".join(traceback.format_exception(etype, value, tb))
+            try:
+                import torch
 
-            if torch.cuda.is_available():
-                d = torch.cuda.current_device()
-                print(f"[qlora_port] rank {rank}: {torch.cuda.memory_allocated(d) / 2**30:.2f} GiB allocated, "
-                      f"{torch.cuda.memory_reserved(d) / 2**30:.2f} GiB reserved", file=sys.stderr, flush=True)
+                if torch.cuda.is_available():
+                    d = torch.cuda.current_device()
+                    text += (f"[qlora_port] rank {rank}: {torch.cuda.memory_allocated(d) / 2**30:.2f} GiB allocated, "
+                             f"{torch.cuda.memory_reserved(d) / 2**30:.2f} GiB reserved\n")
+            except Exception:  # noqa: BLE001 - a CUDA error can make the memory query fail too
+                pass
+            # three outlets: launchers don't always show the workers' raw stderr, but logging (the
+            # path the rest of the run's messages take) and a file always reach the user
+            try:
+                path = os.path.join(fail_dir(), f"qlora_port_rank{rank}.err")
+                with open(path, "w") as f:
+                    f.write(text)
+                text += f"[qlora_port] (also written to {path})\n"
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                LOG.error("\n%s", text)
+                for h in logging.getLogger().handlers + LOG.handlers:
+                    h.flush()
+            except Exception:  # noqa: BLE001
+                pass
+            print("\n" + text, file=sys.stderr, flush=True)
         finally:
             os._exit(1)
 
