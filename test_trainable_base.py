@@ -36,7 +36,7 @@ def lora(model):
     return m
 
 
-def setup(kind, sharded, world, mesh=None):
+def setup(kind, sharded, world, mesh=None, head=False):
     """Base model -> (vocab-parallel registration + forward patch) -> PEFT -> unfreeze -> (FSDP)."""
     from micro_engram.axolotl_port import trainable as T
     from micro_engram.axolotl_port import vocab_parallel as VP
@@ -51,7 +51,7 @@ def setup(kind, sharded, world, mesh=None):
         VP.install_fully_shard_hook()
         VP.patch_causal_lm(base)
     m = lora(base)
-    names = T.unfreeze_base_params(m, value_res=(kind == "ricursive"), embeddings=True)
+    names = T.unfreeze_base_params(m, value_res=(kind == "ricursive"), embeddings=True, lm_head=head)
     if sharded:
         from torch.distributed.fsdp import fully_shard
 
@@ -65,7 +65,7 @@ def full(p):
     return p.full_tensor() if hasattr(p, "full_tensor") else p
 
 
-def run(rank, world, port, q, kind, tmp):
+def run(rank, world, port, q, kind, tmp, head):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=world)
     from torch.distributed.device_mesh import init_device_mesh
@@ -85,7 +85,7 @@ def run(rank, world, port, q, kind, tmp):
     total = sum(int((lab[:, 1:] != -100).sum()) for _, lab in data)
 
     # reference: unsharded, the sum over every rank's tokens, one AdamW step
-    ref, _, names = setup(kind, False, world)
+    ref, _, names = setup(kind, False, world, head=head)
     ref.train()
     loss = sum(TV.ref_loss_sum(ref, ids, lab) for ids, lab in data) / total
     loss.backward()
@@ -96,7 +96,7 @@ def run(rank, world, port, q, kind, tmp):
     ids, lab = data[rank]
 
     mesh = init_device_mesh("cpu", (world,))
-    m, base, names_s = setup(kind, True, world, mesh)
+    m, base, names_s = setup(kind, True, world, mesh, head=head)
     res["names"] = sorted(names_s)
     emb = base.model.embed_tokens
     res["embed_unit_trainable"] = isinstance(emb, FSDPModule) and emb.weight.requires_grad
@@ -118,6 +118,7 @@ def run(rank, world, port, q, kind, tmp):
     res["grad_worst"] = max(worst.values())
     res["grad_embed"] = max(v for k, v in worst.items() if "embed_tokens" in k)
     res["grad_vr"] = max([v for k, v in worst.items() if "value_res_lambda" in k] or [0.0])
+    res["grad_head"] = max([v for k, v in worst.items() if k == "lm_head.weight"] or [0.0])
     for p in m.parameters():
         if p.grad is not None:
             p.grad.mul_(world)  # sum over ranks, as the reference step
@@ -130,7 +131,7 @@ def run(rank, world, port, q, kind, tmp):
     folder = os.path.join(tmp, "ckpt")
     T.save_base_params(m, folder)
     dist.barrier()
-    m2, base2, _ = setup(kind, True, world, mesh)
+    m2, base2, _ = setup(kind, True, world, mesh, head=head)
     n_loaded = T.load_base_params(m2, folder)
     trained = {k: v for k, v in after.items() if k in set(names_s)}
     res["loaded"] = n_loaded
@@ -154,9 +155,9 @@ def run(rank, world, port, q, kind, tmp):
 def main():
     world = 3
     fail = []
-    cases = [("llama", 29711)]
+    cases = [("llama", False, 29711), ("llama", True, 29731)]
     if os.environ.get("RICURSIVE_MODEL_DIR"):
-        cases.append(("ricursive", 29721))
+        cases += [("ricursive", False, 29721), ("ricursive", True, 29741)]
     else:
         print("SKIP Ricursive / value_res_lambda case (set RICURSIVE_MODEL_DIR)")
 
@@ -165,30 +166,31 @@ def main():
         if not ok:
             fail.append(name)
 
-    for kind, port in cases:
+    for kind, head, port in cases:
         with tempfile.TemporaryDirectory() as tmp:
             ctx = mp.get_context("spawn")
             q = ctx.Queue()
-            ps = [ctx.Process(target=run, args=(r, world, port, q, kind, tmp)) for r in range(world)]
+            ps = [ctx.Process(target=run, args=(r, world, port, q, kind, tmp, head)) for r in range(world)]
             for p in ps:
                 p.start()
             results = dict(q.get(timeout=900) for _ in ps)
             for p in ps:
                 p.join()
-        print(f"-- {kind}")
-        n_expected = 1 + (5 if kind == "ricursive" else 0)
+        tag = kind + ("+lm_head" if head else "")
+        print(f"-- {tag}")
+        n_expected = 1 + (5 if kind == "ricursive" else 0) + (1 if head else 0)
         for r in range(world):
             x = results[r]
-            check(f"{kind} rank {r}: {n_expected} base tensors trainable {x['names']}", len(x["names"]) == n_expected)
-            check(f"{kind} rank {r}: embedding is its own FSDP unit and trainable; lm_head never called",
+            check(f"{tag} rank {r}: {n_expected} base tensors trainable {x['names']}", len(x["names"]) == n_expected)
+            check(f"{tag} rank {r}: embedding is its own FSDP unit and trainable; lm_head never called",
                   x["embed_unit_trainable"] and x["head_calls"] == 0, (x["embed_unit_trainable"], x["head_calls"]))
-            check(f"{kind} rank {r}: every gradient == reference (embedding {x['grad_embed']:.1e}, "
-                  f"value_res {x['grad_vr']:.1e})", x["grad_names_match"] and x["grad_worst"] < 1e-4, x["grad_worst"])
-            check(f"{kind} rank {r}: values after one AdamW step == reference", x["step_worst"] < 1e-5, x["step_worst"])
-            check(f"{kind} rank {r}: save -> fresh sharded model -> load gives the trained values",
+            check(f"{tag} rank {r}: every gradient == reference (embedding {x['grad_embed']:.1e}, "
+                  f"value_res {x['grad_vr']:.1e}, lm_head {x['grad_head']:.1e})", x["grad_names_match"] and x["grad_worst"] < 1e-4, x["grad_worst"])
+            check(f"{tag} rank {r}: values after one AdamW step == reference", x["step_worst"] < 1e-5, x["step_worst"])
+            check(f"{tag} rank {r}: save -> fresh sharded model -> load gives the trained values",
                   x["loaded"] == n_expected and x["roundtrip_worst"] == 0.0, (x["loaded"], x["roundtrip_worst"]))
         x = results[0]
-        check(f"{kind}: apply_base_params wrote the trained values into the saved model (bf16)",
+        check(f"{tag}: apply_base_params wrote the trained values into the saved model (bf16)",
               x["applied"] and x["applied_worst"] < 1e-2, (x["applied"], x["applied_worst"]))
     print(f"\n{'ALL PASSED' if not fail else f'{len(fail)} FAILED: {fail}'}")
     sys.exit(1 if fail else 0)

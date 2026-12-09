@@ -77,7 +77,8 @@ def install_fully_shard_hook():
     """Wrap ``torch.distributed.fsdp.fully_shard`` (idempotent): sharding a module that contains
     registered targets first shards each target as its own unit, with the same mesh /
     mixed-precision / offload settings and ``reshard_after_forward=True``. The embedding may be
-    trainable (its unit then also shards its gradient and optimizer state); lm_head must be frozen."""
+    trainable (its unit then also shards its gradient and optimizer state); so may lm_head (its
+    gradient comes from the vocab-parallel loss, see _commit_head_grad)."""
     import torch.distributed.fsdp as fsdp_mod
 
     orig = fsdp_mod.fully_shard
@@ -91,11 +92,6 @@ def install_fully_shard_hook():
             inside = {id(m) for m in module.modules()}
             for t in list(_TARGETS):
                 if id(t) in inside and t is not module and not isinstance(t, FSDPModule):
-                    if not _frozen(t) and _ROLE.get(t) == "head":
-                        # the vocab-parallel loss treats lm_head as a constant
-                        LOG.warning("[qlora_port] vocab-parallel head: lm_head is trainable, left in the root "
-                                    "unit (vocab-parallel loss off)")
-                        continue
                     orig(t, **{**kwargs, "reshard_after_forward": True})
                     LOG.warning("[qlora_port] vocab-parallel head: %s is an FSDP unit of its own",
                                 type(t).__name__)
@@ -125,13 +121,11 @@ class _LocalShard:
         self.chunk = max(1, min(chunk_tokens, fit))
 
 
-def _shard_for(head, device, softcap):
-    """The vocab-parallel shard of ``head`` (an FSDP unit with a 1-D Shard(0) DTensor weight
-    covering all ranks), cached on the module; None when not applicable."""
-    from micro_engram.rows import _group
-
+def _applicable(head):
+    """(weight, world) when ``head`` is an FSDP unit with a 1-D Shard(0) DTensor weight covering all
+    ranks (the vocab-parallel layout), else None. No copies, no collectives."""
     w = getattr(head, "weight", None)
-    if w is None or w.requires_grad or not hasattr(w, "to_local") or not dist.is_initialized():
+    if w is None or not hasattr(w, "to_local") or not dist.is_initialized():
         return None
     mesh = getattr(w, "device_mesh", None)
     placements = getattr(w, "placements", ())
@@ -139,28 +133,65 @@ def _shard_for(head, device, softcap):
     if (mesh is None or mesh.ndim != 1 or len(placements) != 1 or not placements[0].is_shard(0)
             or mesh.size() != world or mesh.mesh.tolist() != list(range(world))):
         return None
+    if w.to_local().shape[0] == 0:
+        return None
+    return w, world
+
+
+def _shard_for(head, device, softcap, compute_dtype=None):
+    """The vocab-parallel shard of ``head``; None when not applicable. A frozen head's rows are
+    copied to the GPU once and cached; a trainable head's rows change every step, so they are
+    copied (in ``compute_dtype``) on every call."""
+    from micro_engram.rows import _group
+
+    a = _applicable(head)
+    if a is None:
+        return None
+    w, world = a
+    trainable = w.requires_grad
     cached = getattr(head, "_me_vp_shard", None)
-    if cached is not None and cached.weight.device == device:
+    if cached is not None and not trainable and cached.weight.device == device:
         cached.softcap = softcap
+        return cached
+    local = w.to_local().detach()
+    dtype = compute_dtype if (trainable and compute_dtype is not None) else local.dtype
+    weight = local.to(device=device, dtype=dtype, copy=True)
+    if cached is not None:
+        cached.weight, cached.softcap = weight, softcap
         return cached
     rank = dist.get_rank()
     V = int(w.shape[0])
     per = -(-V // world)
     start = min(rank * per, V)
-    local = w.to_local().detach().to(device=device, copy=True)
-    if local.shape[0] == 0:
-        return None
-    shard = _LocalShard(local, start, V, rank, world, _group(world), softcap, chunk_tokens=CHUNK_TOKENS)
+    shard = _LocalShard(weight, start, V, rank, world, _group(world), softcap, chunk_tokens=CHUNK_TOKENS)
     head._me_vp_shard = shard
     return shard
 
 
+def _commit_head_grad(head, shard):
+    """Hook body: add the accumulated row gradient (``shard.dW``, complete over every GPU's tokens)
+    to the head's sharded weight gradient, divided by world size like FSDP's averaged gradients
+    of every other parameter. On the shard's own device (the CPU under offload_params)."""
+    from torch.distributed.tensor import DTensor
+
+    p = head.weight
+    loc = p.to_local()
+    g = shard.dW.div_(shard.world).to(device=loc.device, dtype=p.dtype)
+    shard.dW = None
+    dt = DTensor.from_local(g, p.device_mesh, p.placements, run_check=False, shape=p.shape, stride=p.stride())
+    if p.grad is None:
+        p.grad = dt
+    else:
+        p.grad.add_(dt)
+
+
 def vocab_parallel_loss_sum(head, hidden, labels, softcap=None):
     """(sum of this GPU's token losses, its trained-token count) with labels shifted inside each
-    row, or None when the vocab-parallel path doesn't apply. Collective: every rank must call it."""
+    row, or None when the vocab-parallel path doesn't apply. Collective: every rank must call it.
+    A trainable head also gets its gradient (see _commit_head_grad)."""
     from micro_engram.train.head import _VocabParallelCE
 
-    shard = _shard_for(head, hidden.device, softcap)
+    shard = _shard_for(head, hidden.device, softcap, compute_dtype=hidden.dtype)
     if shard is None:
         return None
     B, S, H = hidden.shape
@@ -174,11 +205,19 @@ def vocab_parallel_loss_sum(head, hidden, labels, softcap=None):
     if pad:  # same number of tokens (so chunks and collectives) on every rank
         h = torch.cat([h, h.new_zeros(pad, H)])
         t = torch.cat([t, t.new_full((pad,), IGNORE)])
+    trainable = head.weight.requires_grad
+    if trainable:
+        if not h.requires_grad:
+            raise RuntimeError("vocab-parallel loss: a trainable lm_head needs hidden states that require grad")
+        shard.dW = torch.zeros(shard.rows, shard.d, dtype=torch.float32, device=hidden.device)
     total = _VocabParallelCE.apply(h, t, shard)
+    if trainable:
+        # fires once the CE backward has produced h's gradient, i.e. after dW is complete
+        h.register_hook(lambda grad: _commit_head_grad(head, shard))
     if not _STATE["logged"]:
         _STATE["logged"] = True
         LOG.warning("[qlora_port] vocab-parallel loss active: %d of %d vocab rows on this GPU, chunks of %d "
-                    "tokens", shard.rows, shard.V, shard.chunk)
+                    "tokens%s", shard.rows, shard.V, shard.chunk, " (lm_head trainable)" if trainable else "")
     return total, (t != IGNORE).sum()
 
 
@@ -212,7 +251,7 @@ def patch_causal_lm(model):
         if (args or labels is None or not self.training or kwargs.get("logits_to_keep")
                 or kwargs.get("past_key_values") is not None or kwargs.get("output_attentions")
                 or kwargs.get("output_hidden_states") or head is None
-                or _shard_for(head, labels.device, None) is None):
+                or _applicable(head) is None):
             return orig(self, *args, **kwargs)
         from transformers.modeling_outputs import CausalLMOutputWithPast
 

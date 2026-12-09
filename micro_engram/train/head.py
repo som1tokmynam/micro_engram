@@ -153,6 +153,11 @@ class _VocabParallelCE(torch.autograd.Function):
             if cap is not None:
                 p.mul_(cap)
                 del cap
+            dW = getattr(shard, "dW", None)
+            if dW is not None:
+                # trainable head (axolotl_port): this GPU's rows' gradient over every GPU's tokens of
+                # the chunk, already complete (no reduction needed); fp32 accumulation
+                dW.add_((p.to(w.dtype).t() @ H).float())
             dH = (p.to(w.dtype) @ w).float()                       # [world*n, d], this GPU's vocab part
             if world > 1:
                 out = torch.empty(n, shard.d, dtype=torch.float32, device=dH.device)

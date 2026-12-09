@@ -142,19 +142,21 @@ class QLoRAPortPlugin(BasePlugin):
     def post_lora_load(self, cfg, model):
         vr = bool(cfg.get("qlora_port_train_value_res_lambda"))
         emb = bool(cfg.get("qlora_port_train_embeddings"))
-        if not (vr or emb):
+        head = bool(cfg.get("qlora_port_train_lm_head"))
+        if not (vr or emb or head):
             return
         from . import trainable
 
         if vr and not _is_ricursive(_base_of(model)):
             LOG.warning("[qlora_port] qlora_port_train_value_res_lambda: not a Ricursive model, ignored")
             vr = False
-        names = trainable.unfreeze_base_params(model, value_res=vr, embeddings=emb)
+        names = trainable.unfreeze_base_params(model, value_res=vr, embeddings=emb, lm_head=head)
         dtypes = sorted({str(p.dtype) for n, p in model.named_parameters()
                          if trainable.clean_name(n) in set(names)})
-        LOG.warning("[qlora_port] trainable base params: %d tensors (%s%s), dtype %s; saved with every checkpoint",
-                    len(names), "value_res_lambda x%d" % sum(n.endswith("value_res_lambda") for n in names) if vr else "",
-                    (", " if vr else "") + "embed_tokens" if emb else "", ", ".join(dtypes))
+        parts = (["value_res_lambda x%d" % sum(n.endswith("value_res_lambda") for n in names)] if vr else []) \
+            + (["embed_tokens"] if emb else []) + (["lm_head"] if head else [])
+        LOG.warning("[qlora_port] trainable base params: %d tensors (%s), dtype %s; saved with every checkpoint",
+                    len(names), ", ".join(parts), ", ".join(dtypes))
         if vr and float(cfg.get("weight_decay") or 0) != 0:
             LOG.warning("[qlora_port] weight_decay %s also applies to value_res_lambda and pulls every blend "
                         "toward 50/50: set weight_decay: 0", cfg.get("weight_decay"))
@@ -198,7 +200,8 @@ class QLoRAPortPlugin(BasePlugin):
         step = cfg.get("qlora_port_profile_step")
         if step:
             out.append(patches.profiler_callback(int(step), trainer.args.output_dir, TrainerCallback))
-        if cfg.get("qlora_port_train_value_res_lambda") or cfg.get("qlora_port_train_embeddings"):
+        if (cfg.get("qlora_port_train_value_res_lambda") or cfg.get("qlora_port_train_embeddings")
+                or cfg.get("qlora_port_train_lm_head")):
             from . import trainable
 
             out.append(trainable.callback(lambda: trainer.model, TrainerCallback))

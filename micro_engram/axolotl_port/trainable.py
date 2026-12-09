@@ -45,7 +45,7 @@ def _lora_dtype(model):
     return torch.float32
 
 
-def unfreeze_base_params(model, value_res=True, embeddings=True):
+def unfreeze_base_params(model, value_res=True, embeddings=True, lm_head=False):
     """Make the chosen base parameters trainable (see module doc). Returns their clean names."""
     names = []
     lora_dtype = _lora_dtype(model)
@@ -58,6 +58,17 @@ def unfreeze_base_params(model, value_res=True, embeddings=True):
     if embeddings:
         emb = model.get_input_embeddings()
         w = getattr(emb, "weight", None)
+        if w is not None:
+            w.data = w.data.float()
+            w.requires_grad_(True)
+            for n, p in model.named_parameters():
+                if p is w:
+                    names.append(clean_name(n))
+    if lm_head:
+        # with the vocab-parallel head its gradient comes from the vocab-parallel loss; without it
+        # the model's own loss trains it through autograd (root FSDP unit)
+        head = model.get_output_embeddings()
+        w = getattr(head, "weight", None)
         if w is not None:
             w.data = w.data.float()
             w.requires_grad_(True)

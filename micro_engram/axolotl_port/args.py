@@ -41,3 +41,6 @@ class QLoRAPortArgs(BaseModel):
     qlora_port_train_value_res_lambda: Optional[bool] = False
     # Train the input embeddings (fp32, sharded with qlora_port_vocab_parallel_head; LR: embedding_lr).
     qlora_port_train_embeddings: Optional[bool] = False
+    # Train the output head (fp32; with qlora_port_vocab_parallel_head its gradient comes from the
+    # vocab-parallel loss, sharded 1/world). Needed for new tokens the model must generate.
+    qlora_port_train_lm_head: Optional[bool] = False
