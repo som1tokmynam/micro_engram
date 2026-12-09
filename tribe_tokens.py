@@ -32,6 +32,9 @@ Lore names (--names: the CSV of lore_tokens_rank.py, its suggested=True rows, or
 same two forms; a name whose " Name" form is already one token (" Nautilus") is skipped entirely
 (a bare "Nautilus" token alone would also match inside " Nautilus" and split the space off). Their rows
 start as the mean of the form's current pieces (" Darkstalker" = mean of ▁Dark, stalk, er).
+--max-names N keeps the first N (the CSV is sorted by gain; Ripple has 74 free rows, 28 go to the
+tribes). --literal TEXT adds a string as is, one form, first ids, same mean init (Llama 3:
+--literal '<think>' --literal '</think>' -> 128011 / 128012).
 
 Slots: the longest contiguous run of free slots is used from its start, so the new ids stay
 contiguous for stage1 / show (Gemma 4 <unusedN>: 258885..262143, 3,259 ids; Llama 3
@@ -205,6 +208,12 @@ def check_forms(tok, new, base_tok):
     start, possessive, plural), decode back to the same text, and text without the names must
     tokenize exactly as before."""
     for e in new:
+        if e["kind"] == "literal":
+            for s in (e["text"], "x" + e["text"] + "\nHi", "\n\n" + e["text"] + " ok"):
+                ids = tok(s, add_special_tokens=False).input_ids
+                if e["id"] not in ids or tok.decode(ids) != s:
+                    raise SystemExit(f"{e['text']!r}: {s!r} -> {tok.convert_ids_to_tokens(ids)}")
+            continue
         name = e["text"].lstrip(" ")
         lead = e["text"].startswith(" ")
         for p in PROBES:
@@ -239,6 +248,12 @@ def add(args):
 
     # (text, tribe or None, lead, name, kind, pieces before)
     forms, seen, skipped = [], set(), []
+    for text in args.literal:  # e.g. <think> / </think> on Llama 3: one form, first ids, mean of its pieces
+        ids = tok(text, add_special_tokens=False).input_ids
+        if len(ids) == 1:
+            raise SystemExit(f"{text!r} is already a single token ({ids[0]}): nothing to add")
+        seen.add(text)
+        forms.append((text, None, "", text, "literal", ids))
     tribes = tribe_names(args.tribes, args.plurals, args.extra) if args.tribes else []
     for tribe, names in tribes:
         for name in names:
@@ -251,7 +266,10 @@ def add(args):
                     seen.add(text)
                     forms.append((text, tribe, lead, name, "tribe", ids))
     lore = lore_names(args.names) if args.names else []
+    taken = 0
     for name, cat in lore:
+        if args.max_names and taken >= args.max_names:  # the CSV is sorted by gain: the first are the best
+            break
         # " Nautilus" already one token: skip the name, the bare form too. Added tokens match on the raw
         # text, so a bare "Nautilus" alone would also match inside " Nautilus" and split the space off.
         if len(tok(" " + name, add_special_tokens=False).input_ids) == 1:
@@ -263,12 +281,16 @@ def add(args):
             if len(ids) > 1 and text not in seen:  # a bare form that is one token already: leave it
                 seen.add(text)
                 forms.append((text, None, lead, name, cat, ids))
+        taken += 1
     if not forms:
         raise SystemExit("nothing to add (no --tribes / --names)")
 
     tok_json = tok_config = None
     if len(tok) + len(forms) <= V:  # spare rows beyond the tokenizer (Ripple): append
         mode, first, slots = "append", len(tok), None
+    elif len(tok) < V:
+        raise SystemExit(f"{len(forms)} new tokens but only {V - len(tok)} free rows after the tokenizer "
+                         f"(ids {len(tok)}..{V - 1}): lower --max-names")
     else:  # no spare rows (Gemma 4): reuse <unusedN> slots in place
         with open(base / "tokenizer.json", encoding="utf-8") as f:
             tok_json = json.load(f)
@@ -312,7 +334,9 @@ def add(args):
             if tid != first + i:
                 raise SystemExit(f"{text!r} got id {tid}, expected {first + i}")
             e = {"id": tid, "text": text, "tribe": tribe, "name": name, "kind": kind}
-            if kind == "tribe":
+            if kind == "literal":
+                e.update({"from": "pieces", "init": "mean", "pieces": pieces})
+            elif kind == "tribe":
                 e.update({"from": " dragon" if lead else "dragon",
                           "init": "dragon+description" if tribe in desc else "dragon"})
             else:
@@ -349,9 +373,11 @@ def add(args):
                    "init": args.init, "desc_weight": args.desc_weight if desc else None, "tokens": new},
                   f, indent=1, ensure_ascii=False)
     n_tribe = sum(e["kind"] == "tribe" for e in new)
+    n_lit = sum(e["kind"] == "literal" for e in new)
     print(f"added {len(new)} tokens (ids {first}..{first + len(new) - 1}, {mode}"
           + (f" {slots[0]}..{slots[-1]}" if slots else "") + f"): {n_tribe} for {len(tribes)} tribes, "
-          f"{len(new) - n_tribe} for {len({e['name'] for e in new if e['kind'] != 'tribe'})} lore names; "
+          f"{len(new) - n_tribe - n_lit} for {len({e['name'] for e in new if e['kind'] not in ('tribe', 'literal')})} "
+          f"lore names" + (f", {n_lit} literal" if n_lit else "") + "; "
           f"rows of {', '.join(keys)} -> {out}")
     if n_tribe:
         print(f"  tribes: ' dragon' ({src[' ']}) / 'dragon' ({src['']}) rows"
@@ -359,7 +385,7 @@ def add(args):
               + (f"; no lore text, dragon copy only: {[t for t, _ in tribes if t not in desc]}"
                  if desc and len(desc) < len(tribes) else ""))
     if len(new) > n_tribe:
-        print("  lore names: mean of each form's current pieces")
+        print("  lore names / literals: mean of each form's current pieces")
     if skipped:
         print(f"  skipped, ' Name' is already one token ({len(skipped)}): " + ", ".join(skipped))
     return new
@@ -729,6 +755,10 @@ def main(argv=None):
     a.add_argument("--tribes", help="DatasetGen configs/tribes.json")
     a.add_argument("--names", help="lore names: lore_tokens_rank.py's CSV (rows with suggested=True) or a "
                                    "text file, one name per line")
+    a.add_argument("--max-names", type=int, default=0,
+                   help="only the first N lore names that get tokens (the rank CSV is sorted by gain); Ripple: 74 free rows")
+    a.add_argument("--literal", action="append", default=[], metavar="TEXT",
+                   help="a string added as is (one form, first ids), e.g. --literal '<think>' --literal '</think>'")
     a.add_argument("--avoid-ids", default="", metavar="ID,ID",
                    help="slot mode: ids to leave free, e.g. '128011,128012' for <think> / </think> on Llama 3")
     a.add_argument("--out", required=True)

@@ -1,0 +1,154 @@
+# Smoke config: Axolotl QLoRA SFT + the micro_engram QLoRA-port plugin. EVERY plugin key is listed.
+#
+# Purpose: a short run (max_steps: 3) to check that a model loads, trains, and prints the
+# [qlora_port] startup lines, before you copy pieces into a real config.
+#   axolotl train configs/smoke_qlora_port.yaml        (or: accelerate launch -m axolotl.cli.train ...)
+# For a real run: delete max_steps, profile and the smoke paths, and set num_epochs / save_steps.
+#
+# Pick ONE model block below (Gemma 4 is active; Ripple and Llama 3.3 are commented).
+# The base is the folder written by `tribe_tokens.py add` (plus `stage1` if you ran it), so the
+# tokenizer already holds the tribe/lore tokens. Prepare the dataset with THAT tokenizer.
+#
+# Env (5x3090): PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_P2P_LEVEL=SYS
+#               AXOLOTL_DO_NOT_TRACK=1 TORCH_CPP_LOG_LEVEL=ERROR
+
+# ============================ model (pick one block) ============================
+# --- Gemma 4 31B (tied embeddings: embed_tokens is also the output head) ---
+base_model: /mnt/oiseauxai1data1/modelweights/gemma-4-31B-it-lore-s1   # tribe_tokens.py output
+tokenizer_config: /mnt/oiseauxai1data1/modelweights/gemma-4-31B-it-lore-s1
+trust_remote_code: false
+gemma4_hybrid_attn_impl: true        # FA2 on sliding layers; items 1-2 of the port need it
+large_head_attention: auto           # packed rows on the 512-dim global layers -> Triton kernel
+attn_implementation: flash_attention_2
+freeze_mm_modules: true
+fused_attn_kernel: true
+chat_template: jinja
+chat_template_jinja: /mnt/oiseauxai1data1/modelweights/gemma-4-31B-it-lore-s1/chat_template.jinja
+chat_template_kwargs:
+  enable_thinking: true
+eot_tokens:
+  - "<turn|>"
+# FSDP layer class: Gemma4TextDecoderLayer (fsdp_config at the bottom)
+
+# --- Ripple-65B (remote code "ricursive", untied embed / lm_head) ---
+# base_model: /mnt/oiseauxai1data1/modelweights/Ripple-65B-Preview-lore-s1
+# tokenizer_config: /mnt/oiseauxai1data1/modelweights/Ripple-65B-Preview-lore-s1
+# trust_remote_code: true
+# attn_implementation: sdpa          # transformers refuses FA2 for the remote class; the port calls flash-attn itself
+# FSDP layer class: the decoder layer class in modeling_ricursive.py (check its name)
+
+# --- Llama 3.3 70B (untied) ---
+# base_model: /mnt/oiseauxai1data1/modelweights/Llama-3.3-70B-Instruct-lore-s1
+# tokenizer_config: /mnt/oiseauxai1data1/modelweights/Llama-3.3-70B-Instruct-lore-s1
+# attn_implementation: flash_attention_2
+# eot_tokens: ["<|eot_id|>"]
+# FSDP layer class: LlamaDecoderLayer
+
+# ============================ data ============================
+datasets:
+  - path: /home/som1tokmynam/LLM/model_training/axolotl/data/combined.jsonl
+    type: chat_template
+    field_messages: conversations
+    message_property_mappings:
+      role: role
+      content: value
+      reasoning_content: reasoning_content
+    roles:
+      user: ["human", "user"]
+      assistant: ["gpt", "assistant"]
+      system: ["system"]
+sequence_len: 8192
+sample_packing: true
+pad_to_sequence_len: true
+train_on_inputs: false
+dataset_num_proc: 24
+dataset_prepared_path: /mnt/oiseauxai1data1/training/prepared_datasets/smoke-qlora-port
+output_dir: /mnt/oiseauxai1data1/training/lora/smoke-qlora-port
+
+# ============================ QLoRA (your recipe) ============================
+load_in_4bit: true
+adapter: qlora
+lora_r: 64                           # set yours
+lora_alpha: 64                       # set yours
+lora_dropout: 0.0                    # > 0 disables the fused-LoRA fast path
+lora_target_linear: true
+
+micro_batch_size: 1
+gradient_accumulation_steps: 3       # x 5 GPUs = 15 sequences per step
+num_epochs: 3
+max_steps: 3                         # SMOKE: delete for a real run
+optimizer: adamw_torch_fused         # 8-bit optimizers misbehave under FSDP2
+learning_rate: 4.5e-4
+weight_decay: 0.0
+max_grad_norm: 2.0
+warmup_ratio: 0.05
+qlora_port_lr_epoch_decay: 0.5       # step decay: LR halves at each epoch start (replaces lr_scheduler)
+
+bf16: auto
+tf32: true
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+activation_offloading: true
+logging_steps: 1
+save_steps: 1000                     # SMOKE: nothing gets saved in 3 steps
+seed: 42
+
+# ============================ QLoRA port plugin: every key ============================
+plugins:
+  - axolotl.integrations.cut_cross_entropy.CutCrossEntropyPlugin
+  - axolotl.integrations.liger.LigerPlugin
+  - micro_engram.axolotl_port.plugin.QLoRAPortPlugin
+liger_rms_norm: true
+liger_glu_activation: true
+liger_rope: false
+
+# --- fixes, all on by default (set false only to A/B one) ---
+qlora_port_dynamic_packing: true          # global layers detect per call whether a row is really packed
+qlora_port_continue_pad_positions: true   # right padding continues position_ids (one-doc rows stay one doc)
+qlora_port_mask_cross_doc_targets: true   # a packed doc's first token isn't the previous doc's target
+qlora_port_unmask_global_layers: true     # no model-built global mask -> packed rows reach the Triton kernel
+qlora_port_token_loss: true               # per-token loss over the whole step (not a mean of micro-batch means)
+qlora_port_fail_fast: true                # a crashing rank exits instead of hanging NCCL
+qlora_port_fused_lora: true               # LoRA scale+add folded into one addmm (any model)
+
+# --- opt-in ---
+qlora_port_average_tokens_across_devices: true   # per-token mean across GPUs too (Axolotl forces it off)
+qlora_port_profile_step: 3                # SMOKE: profile step 3 -> output_dir/profile/ (delete for real runs)
+qlora_port_vocab_parallel_head: false     # Ripple / Llama: true (embed + lm_head sharded, ~2-4 GB/GPU saved).
+                                          # Gemma: tied embeddings -> not supported, skipped with a log line
+
+# --- new tokens during SFT (opt-in) ---
+# After tribe_tokens.py stage1 the new rows are already trained, so the base embeddings can stay
+# frozen. To keep moving them during SFT (the "embeddings + SFT together" plan):
+qlora_port_train_embeddings: false        # input embeddings, fp32 (Gemma: the tied table = also the head)
+qlora_port_train_lm_head: false           # untied models (Ripple/Llama): needed so the model can GENERATE new tokens
+# embedding_lr: 5e-6                      # Axolotl's LR group for *embed_tokens*: keep it far below the LoRA LR
+# After merging: python -m micro_engram.axolotl_port.trainable <output_dir> <merged folder>
+#   (merge_lora.py does this for you)
+
+# --- Ripple only (ignored on other models) ---
+qlora_port_ricursive_varlen: true         # packed rows on FA2 varlen, documents isolated, sliding window 1023
+qlora_port_ricursive_loss_chunk: 1024     # loss in 1024-token chunks (no [S, 100352] logits); 0 = off
+qlora_port_ricursive_fused_mlp: true      # clamp -> silu -> mul as one Triton kernel
+qlora_port_ricursive_fused_rmsnorm: true  # all RMSNorms as one Triton kernel
+qlora_port_train_value_res_lambda: false  # train the 80 value-residual blend scalars; with it:
+# lr_groups:
+#   - name: value_res
+#     modules: [value_res_lambda]
+#     lr: 1.0e-3
+
+# ============================ FSDP2 ============================
+fsdp_version: 2
+fsdp_config:
+  offload_params: false
+  cpu_ram_efficient_loading: false
+  auto_wrap_policy: TRANSFORMER_BASED_WRAP
+  transformer_layer_cls_to_wrap: Gemma4TextDecoderLayer   # Ripple: its decoder layer class; Llama: LlamaDecoderLayer
+  state_dict_type: SHARDED_STATE_DICT
+  reshard_after_forward: true
+  # activation_checkpointing: NO -- use gradient_checkpointing above (FSDP AC was worse on 3090s)
+
+# wandb_project: smoke-qlora-port
+# wandb_name: smoke-qlora-port
+strict: false

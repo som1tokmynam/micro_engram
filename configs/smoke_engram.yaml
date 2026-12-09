@@ -1,0 +1,127 @@
+# Smoke config: micro_engram.train (pure PyTorch FSDP2, NF4 base, no LoRA). EVERY key is listed.
+#
+#   torchrun --nproc_per_node 5 -m micro_engram.train configs/smoke_engram.yaml
+#
+# Trains ONLY the engram tables on a frozen 4-bit base (stage 1 = CPT text, stage 2 = SFT chat).
+# Run it on the model the engram will serve with: the merged SFT model, whose tokenizer has the
+# lore tokens. Rebuild canon_paper.pt with that tokenizer first (build_canon.py), so each
+# " Name" / "Name" pair is merged like the other words.
+# Unknown keys are an error. Axolotl-only keys (plugins, bf16, strict...) are accepted with one
+# warning. LoRA keys (adapter, lora_*) are refused.
+# Gemma 4 only for now (the hybrid-attention path); the defaults below are your stage-1 A5 settings.
+# Env: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_P2P_LEVEL=SYS TORCH_CPP_LOG_LEVEL=ERROR
+
+# ============================ model ============================
+base_model: /mnt/oiseauxai1data1/modelweights/G4-31B-Animus-lore          # merged SFT model
+tokenizer_config: /mnt/oiseauxai1data1/modelweights/G4-31B-Animus-lore
+load_in_4bit: true                   # NF4 base via bitsandbytes (8-bit is not supported)
+attn_implementation: flash_attention_2
+gemma4_hybrid_attn_impl: true        # FA2 on sliding layers; globals: SDPA (1 doc) / Triton (packed)
+large_head_attention: auto           # sdpa | auto | triton_flash  (old key flash_attn_d512: true == auto)
+fused_attn_kernel: true              # fused q/k/v norm + RoPE
+liger_rms_norm: true
+liger_glu_activation: true
+liger_layer_norm: false              # no LayerNorm in Gemma 4's text model: no-op
+liger_rope: false                    # must stay off (fused_attn_kernel covers it)
+tf32: true
+
+# ============================ data ============================
+datasets:
+  - path: /home/som1tokmynam/LLM/model_training/axolotl/data/pretraining.jsonl
+    type: completion                 # stage 1. Stage 2: type: chat_template (block below)
+    field: text
+#  - path: /home/som1tokmynam/LLM/model_training/axolotl/data/combined.jsonl
+#    type: chat_template
+#    field_messages: conversations
+#    message_property_mappings: {role: role, content: value, reasoning_content: reasoning_content}
+#    roles: {user: ["human", "user"], assistant: ["gpt", "assistant"], system: ["system"]}
+#    roles_to_train: ["assistant"]
+sequence_len: 8192
+sample_packing: true
+shuffle_each_epoch: true             # bins reshuffled every epoch (seed + epoch)
+dataset_num_proc: 24
+dataset_prepared_path: /mnt/oiseauxai1data1/training/prepared_datasets/smoke-engram
+# axolotl_prepared_dataset: /path/to/axolotl/prepared/<hash>   # read an Axolotl prepared dataset as is
+# chat_template_jinja: /path/to/chat_template.jinja            # stage 2 (file or the template text)
+# chat_template_kwargs: {enable_thinking: true, preserve_thinking: true}
+# eot_tokens: ["<turn|>"]
+output_dir: /mnt/oiseauxai1data1/training/lora/smoke-engram
+
+# ============================ engram ============================
+micro_engram_layer: 5                # inject after this decoder layer (5 = first global layer: best so far)
+micro_engram_table_size: 2097152     # rows per table for orders not in table_sizes
+micro_engram_table_sizes:            # per n-gram order; 0/null drops an order. Size rows so load <= 1
+  2: 2097152
+  3: 4194304
+  # 4: 4194304                       # 4-grams memorized book phrasing in stage 1: off
+micro_engram_dim: 64                 # row width
+micro_engram_heads: 4                # hash tables per order (8 overfit the book register)
+micro_engram_gate: scalar_sqrt       # scalar | scalar_sqrt (recommended) | ple
+micro_engram_dtype: bf16             # bf16 | fp32 (fp32 master weights, ~2x engram memory)
+micro_engram_canon_path: /mnt/oiseauxai1data1/modelweights/G4-31B-Animus-lore/canon_paper.pt
+micro_engram_optimizer: rowwise_adam # lazy_adam | rowwise_adam (one 2nd moment per row: half the state)
+micro_engram_sharding: rows          # always rows here (key kept for old YAMLs)
+micro_engram_stochastic_rounding: true   # bf16 updates smaller than half a step add up on average
+micro_engram_stats_steps: 10         # weight/gate stats every N steps (0 = off)
+micro_engram_dense_lr: 8.0e-4        # key/value/gates/scales; default = learning_rate
+micro_engram_train_scales: true      # false: scalar_sqrt's norm scales stay fixed
+micro_engram_lr_epoch_decay: 0.5     # LR halves at each epoch start (replaces lr_scheduler)
+# micro_engram_seed: 50035           # hash seed; default 10007 x layer
+# micro_engram_init_from: /path/to/stage1/output   # stage 2: start from the stage-1 engram (checkpoint-72)
+# micro_engram_frozen: false         # true: load init_from but don't train it
+# micro_engram_extra:                # more engrams at other layers (unset fields copy the main's)
+#   - layer: 29
+#     table_size: 2097152
+#     table_sizes: {2: 1048576, 3: 3145728}
+#     dim: 64
+#     heads: 4
+#     gate: scalar_sqrt
+#     seed: 290203
+#     init_from: /path/to/run_output
+#     frozen: false
+# micro_engram_memory_snapshot: 2    # diagnostics: CUDA memory snapshot of N steps (slow)
+# micro_engram_save_steps / micro_engram_save_trainable_only: accepted for old YAMLs, unused
+
+# ============================ training ============================
+micro_batch_size: 1                  # rows are flattened to one varlen row anyway
+gradient_accumulation_steps: 3
+num_epochs: 2                        # 2 was best (checkpoint-72)
+max_steps: 3                         # SMOKE: delete for a real run
+learning_rate: 5.0e-3                # tables: each row only moves when its n-gram appears
+lr_scheduler: constant_with_warmup   # constant | constant_with_warmup | cosine | linear | warmup_stable_decay
+# lr_scheduler_kwargs: {}
+# cosine_min_lr_ratio: 0.1
+warmup_ratio: 0.05                   # or warmup_steps
+weight_decay: 0.0
+adam_beta1: 0.9
+adam_beta2: 0.999
+adam_epsilon: 1.0e-8
+max_grad_norm: 2.0
+seed: 42
+
+# ============================ memory / speed ============================
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false               # must be false
+activation_offloading: true          # pinned-pool CPU offload of checkpointed activations
+no_grad_prefix: true                 # layers before the first trained engram run without autograd
+sharded_vocab: true                  # embedding / head rows split across GPUs, vocab-parallel loss
+sparse_row_grads: true               # lazy/rowwise adam: only touched rows carry gradients
+loss_chunk_tokens: 2048              # tokens per loss chunk (auto-shrunk to keep logits ~512 MB)
+fsdp_config:
+  offload_params: false
+  cpu_ram_efficient_loading: false
+  reshard_after_forward: true
+  # activation_checkpointing: refused -- use gradient_checkpointing
+
+# ============================ checkpoints / logging ============================
+save_steps: 1000                     # SMOKE: nothing saved in 3 steps (real: 36)
+save_total_limit: 20
+auto_resume_from_checkpoints: true
+# resume_from_checkpoint: /path/to/checkpoint-N
+logging_steps: 1
+profile_step: 3                      # SMOKE: torch.profiler on step 3 -> output_dir/profile/
+# wandb_project: smoke-engram
+# wandb_name: smoke-engram
+# wandb_entity: CrucibleLabs
+# wandb_mode: offline

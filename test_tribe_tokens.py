@@ -214,8 +214,8 @@ def main():
         make_tokenizer(small)
         make_model(small, n0 + 4)
         p = run("add", "--base", small, "--tribes", tribes, "--out", os.path.join(tmp, "small_out"), "--plurals")
-        check("too few free rows and no <unused> slots: refused", p.returncode != 0
-              and "contiguous free slots" in p.stdout + p.stderr, p.stdout + p.stderr)
+        check("too few free rows after the tokenizer: refused (lower --max-names)", p.returncode != 0
+              and "free rows after the tokenizer" in p.stdout + p.stderr, p.stdout + p.stderr)
         slots_case(tmp, tribes)
 
         # ---- stage 1 on the singular folder (6 tokens; AllWing never appears in the lore) ----
