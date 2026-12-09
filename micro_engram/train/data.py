@@ -312,10 +312,25 @@ def read_axolotl_prepared(path):
     return Samples.from_list(items)
 
 
+def check_new_tokens(samples, tok_path, where):
+    """A model folder made by tribe_tokens.py add (tribe_tokens.json) has new name tokens: data holding
+    none of them was tokenized with the old tokenizer (names still split into pieces). Refuse it."""
+    info_path = os.path.join(tok_path, "tribe_tokens.json")
+    if not os.path.isfile(info_path):
+        return
+    with open(info_path, encoding="utf-8") as f:
+        ids = np.array([e["id"] for e in json.load(f)["tokens"]], dtype=samples.tokens.dtype)
+    if not np.isin(samples.tokens, ids).any():
+        raise ValueError(f"{where}: none of the {len(ids)} new tokens of {info_path} occurs in it: it was "
+                         "tokenized with the old tokenizer. Prepare it again with this model's tokenizer.")
+
+
 def prepare(cfg, tokenizer, tok_path, rank=0, barrier=None):
     """Samples for this run: from the cache, else tokenized on rank 0 and cached."""
     if cfg.axolotl_prepared_dataset:
-        return read_axolotl_prepared(cfg.axolotl_prepared_dataset)
+        s = read_axolotl_prepared(cfg.axolotl_prepared_dataset)
+        check_new_tokens(s, tok_path, cfg.axolotl_prepared_dataset)
+        return s
     folder = None
     if cfg.dataset_prepared_path:
         folder = os.path.join(cfg.dataset_prepared_path, "micro_engram-" + data_hash(cfg, tok_path))

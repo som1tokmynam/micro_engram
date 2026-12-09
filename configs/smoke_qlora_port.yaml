@@ -71,7 +71,10 @@ adapter: qlora
 lora_r: 64                           # set yours
 lora_alpha: 64                       # set yours
 lora_dropout: 0.0                    # > 0 disables the fused-LoRA fast path
-lora_target_linear: true
+# Gemma 4: language model only. The vision tower has its own q/k/v/o/gate/up/down_proj (Gemma4ClippableLinear):
+# lora_target_linear or a plain [q_proj, ...] list would put LoRA on them too (the Gemma docs: exclude the towers).
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn|mlp)\.(q|k|v|o|gate|up|down)_proj'
+# Ripple / Llama (text only): lora_target_linear: true
 
 micro_batch_size: 1
 gradient_accumulation_steps: 3       # x 5 GPUs = 15 sequences per step
