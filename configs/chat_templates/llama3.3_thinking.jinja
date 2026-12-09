@@ -1,6 +1,6 @@
 {#- Llama 3.3 chat template + a thinking block (<think> / </think>: tokens 128011 / 128012 in the
-    tribe_tokens.py "-lore" tokenizer). Stock Llama 3.3 headers and system preamble; tool calling
-    removed (not used).
+    tribe_tokens.py "-lore" tokenizer). Everything else is the stock Llama 3.3 template, tool calling
+    included (custom tools as JSON, built-in tools after <|python_tag|>, results in "ipython" turns).
 
     Kwargs (apply_chat_template / chat_template_kwargs):
       enable_thinking   (default true)  false: every shown thinking block is empty and the generation
@@ -9,36 +9,107 @@
                                         RP data is trained and served: all turns, CoT in history).
                                         false: only turns after the last user message keep it (the
                                         Gemma / Qwen stock behaviour); earlier turns show the answer only.
+                                        The tool calls of the current turn come after the last user
+                                        message, so their thinking stays (as the Gemma docs ask).
+      tools / custom_tools, builtin_tools, tools_in_user_message (default true), date_string: stock.
 
     An assistant turn's thinking comes from message.reasoning_content (or message.reasoning), or from
     the content itself when it starts with <think>...</think> (SillyTavern "Always keep CoT in
-    history" sends it inline): both render the same. Shown,
-    a turn is:  <think>\nREASONING\n</think>\n\nANSWER<|eot_id|>
+    history" sends it inline): both render the same. Shown, a turn is
+        <think>\nREASONING\n</think>\n\nANSWER<|eot_id|>
+    and a tool call (stock format, the message's text content is not rendered, as in stock)
+        <think>\nREASONING\n</think>\n\n{"name": ..., "parameters": ...}<|eot_id|>
+        <think>\nREASONING\n</think>\n\n<|python_tag|>brave_search.call(query="...")<|eom_id|>
     The generation prompt ends with "<think>\n" (or the whole empty block when thinking is off), so
     rendering the first turns + generation prompt is a prefix of rendering the whole conversation
     (what Axolotl and micro_engram.train use to find the trained spans). With preserve_thinking false
     that only holds for the last turn: train with preserve_thinking true. -#}
+{%- macro think_block(message, show) -%}
+    {%- if show -%}
+        {%- set content = (message.get('content') or '') | trim -%}
+        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' -%}
+        {%- if not reasoning and content.startswith('<think>') and '</think>' in content -%}
+            {%- set reasoning = content.split('</think>')[0][7:] -%}
+        {%- endif -%}
+        {{- '<think>\n' + ((reasoning | trim) if enable_thinking else '') + '\n</think>\n\n' -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro answer(message) -%}
+    {%- set content = (message.get('content') or '') | trim -%}
+    {%- if content.startswith('<think>') and '</think>' in content -%}
+        {#- thinking sent inline in the content (SillyTavern "Always keep CoT in history") -#}
+        {%- set content = content.split('</think>')[1:] | join('</think>') | trim -%}
+    {%- endif -%}
+    {{- content -}}
+{%- endmacro -%}
 {{- bos_token }}
 {%- set enable_thinking = enable_thinking | default(true) %}
 {%- set preserve_thinking = preserve_thinking | default(true) %}
+{%- if custom_tools is defined %}
+    {%- set tools = custom_tools %}
+{%- endif %}
+{%- if not tools_in_user_message is defined %}
+    {%- set tools_in_user_message = true %}
+{%- endif %}
 {%- if not date_string is defined %}
     {%- set date_string = "26 Jul 2024" %}
 {%- endif %}
+{%- if not tools is defined %}
+    {%- set tools = none %}
+{%- endif %}
 
-{#- System message: the first message if it is one #}
-{%- if messages and messages[0]['role'] == 'system' %}
+{#- This block extracts the system message, so we can slot it into the right place. #}
+{%- if messages[0]['role'] == 'system' %}
     {%- set system_message = messages[0]['content'] | trim %}
     {%- set messages = messages[1:] %}
 {%- else %}
     {%- set system_message = "" %}
 {%- endif %}
+
+{#- System message + builtin tools #}
 {{- "<|start_header_id|>system<|end_header_id|>\n\n" }}
+{%- if builtin_tools is defined or tools is not none %}
+    {{- "Environment: ipython\n" }}
+{%- endif %}
+{%- if builtin_tools is defined %}
+    {{- "Tools: " + builtin_tools | reject('equalto', 'code_interpreter') | join(", ") + "\n\n"}}
+{%- endif %}
 {{- "Cutting Knowledge Date: December 2023\n" }}
 {{- "Today Date: " + date_string + "\n\n" }}
+{%- if tools is not none and not tools_in_user_message %}
+    {{- "You have access to the following functions. To call a function, please respond with JSON for a function call." }}
+    {{- 'Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}.' }}
+    {{- "Do not use variables.\n\n" }}
+    {%- for t in tools %}
+        {{- t | tojson(indent=4) }}
+        {{- "\n\n" }}
+    {%- endfor %}
+{%- endif %}
 {{- system_message }}
 {{- "<|eot_id|>" }}
 
-{#- Index of the last user message: turns after it always keep their thinking #}
+{#- Custom tools are passed in a user message with some extra guidance #}
+{%- if tools_in_user_message and not tools is none %}
+    {#- Extract the first user message so we can plug it in here #}
+    {%- if messages | length != 0 %}
+        {%- set first_user_message = messages[0]['content'] | trim %}
+        {%- set messages = messages[1:] %}
+    {%- else %}
+        {{- raise_exception("Cannot put tools in the first user message when there's no first user message!") }}
+    {%- endif %}
+    {{- '<|start_header_id|>user<|end_header_id|>\n\n' -}}
+    {{- "Given the following functions, please respond with a JSON for a function call " }}
+    {{- "with its proper arguments that best answers the given prompt.\n\n" }}
+    {{- 'Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}.' }}
+    {{- "Do not use variables.\n\n" }}
+    {%- for t in tools %}
+        {{- t | tojson(indent=4) }}
+        {{- "\n\n" }}
+    {%- endfor %}
+    {{- first_user_message + "<|eot_id|>"}}
+{%- endif %}
+
+{#- Index of the last user message: assistant turns after it always keep their thinking #}
 {%- set ns = namespace(last_user=-1) %}
 {%- for message in messages %}
     {%- if message['role'] == 'user' %}
@@ -47,24 +118,49 @@
 {%- endfor %}
 
 {%- for message in messages %}
-    {%- if message['role'] == 'assistant' %}
-        {%- set content = message['content'] | trim %}
-        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' %}
-        {%- if not reasoning and content.startswith('<think>') and '</think>' in content %}
-            {#- thinking sent inline in the content (SillyTavern "Always keep CoT in history") #}
-            {%- set reasoning = content.split('</think>')[0][7:] %}
-            {%- set content = content.split('</think>')[1:] | join('</think>') | trim %}
+    {%- set show_thinking = preserve_thinking or loop.index0 > ns.last_user %}
+    {%- if message['role'] == 'assistant' and message.get('tool_calls') %}
+        {%- if not message.tool_calls | length == 1 %}
+            {{- raise_exception("This model only supports single tool-calls at once!") }}
         {%- endif %}
-        {%- set reasoning = (reasoning | trim) if enable_thinking else '' %}
-        {{- '<|start_header_id|>assistant<|end_header_id|>\n\n' }}
-        {%- if preserve_thinking or loop.index0 > ns.last_user %}
-            {{- '<think>\n' + reasoning + '\n</think>\n\n' }}
+        {%- set tool_call = message.tool_calls[0].function if message.tool_calls[0].function is defined else message.tool_calls[0] %}
+        {{- '<|start_header_id|>assistant<|end_header_id|>\n\n' -}}
+        {{- think_block(message, show_thinking) -}}
+        {%- if builtin_tools is defined and tool_call.name in builtin_tools %}
+            {{- "<|python_tag|>" + tool_call.name + ".call(" }}
+            {%- for arg_name, arg_val in tool_call.arguments | items %}
+                {{- arg_name + '="' + arg_val + '"' }}
+                {%- if not loop.last %}
+                    {{- ", " }}
+                {%- endif %}
+            {%- endfor %}
+            {{- ")" }}
+        {%- else %}
+            {{- '{"name": "' + tool_call.name + '", ' }}
+            {{- '"parameters": ' }}
+            {{- tool_call.arguments | tojson }}
+            {{- "}" }}
         {%- endif %}
-        {{- content + '<|eot_id|>' }}
-    {%- elif message['role'] in ['user', 'system'] %}
-        {{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] | trim + '<|eot_id|>' }}
+        {%- if builtin_tools is defined %}
+            {#- This means we're in ipython mode #}
+            {{- "<|eom_id|>" }}
+        {%- else %}
+            {{- "<|eot_id|>" }}
+        {%- endif %}
+    {%- elif message['role'] == 'assistant' %}
+        {{- '<|start_header_id|>assistant<|end_header_id|>\n\n' -}}
+        {{- think_block(message, show_thinking) -}}
+        {{- answer(message) + '<|eot_id|>' }}
+    {%- elif message['role'] == 'tool' or message['role'] == 'ipython' %}
+        {{- "<|start_header_id|>ipython<|end_header_id|>\n\n" }}
+        {%- if message.content is mapping or message.content is iterable %}
+            {{- message.content | tojson }}
+        {%- else %}
+            {{- message.content }}
+        {%- endif %}
+        {{- "<|eot_id|>" }}
     {%- else %}
-        {{- raise_exception('Unexpected message role: ' + message['role']) }}
+        {{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] | trim + '<|eot_id|>' }}
     {%- endif %}
 {%- endfor %}
 {%- if add_generation_prompt %}
