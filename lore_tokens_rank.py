@@ -19,8 +19,10 @@ skipped: they already have their tokens.
 Counting: case-sensitive whole-word matches (letters around a match don't count) in
 data/books/*.txt and data/combined.jsonl (raw lines). Big files take a few minutes.
 
-"suggested" = pieces >= --min-pieces, not an English word, mentions >= --min-mentions, not already
-a single token. The final list is yours to pick: this only ranks.
+"suggested" = a single-word name (no space; multi-word names are listed but only suggested with
+--multiword) whose worse form splits into >= --min-pieces tokens, not an English word, mentions >=
+--min-mentions. Both splits are shown: the bare form ("Name") matters for names right after a quote
+mark or at a line start, which RP dialogue is full of. The final list is yours to pick: this only ranks.
 """
 import argparse
 import csv
@@ -113,6 +115,7 @@ def main(argv=None):
     ap.add_argument("--no-count", action="store_true", help="skip counting (fast look at the token splits)")
     ap.add_argument("--min-pieces", type=int, default=3)
     ap.add_argument("--min-mentions", type=int, default=20)
+    ap.add_argument("--multiword", action="store_true", help="also suggest multi-word names (Kingdom of the Sea)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -128,7 +131,11 @@ def main(argv=None):
 
     books = sorted(glob.glob(os.path.join(args.datasetgen, "data", "books", "*.txt")))
     sft = args.sft or os.path.join(args.datasetgen, "data", "combined.jsonl")
-    sft = [sft] if os.path.isfile(sft) else []
+    if not os.path.isfile(sft):
+        print(f"note: SFT file not found ({sft}): counting the books only; pass --sft <path>")
+        sft = []
+    else:
+        sft = [sft]
     all_names = [n for n, _, _ in names]
     if args.no_count:
         c_books, c_sft = Counter(), Counter()
@@ -143,11 +150,14 @@ def main(argv=None):
         pieces = max(len(sp), len(bare))
         mentions = c_books[name] + c_sft[name]
         english = name.lower() in eng
-        suggested = (pieces >= args.min_pieces and not english and mentions >= args.min_mentions)
+        multi = " " in name
+        suggested = (pieces >= args.min_pieces and not english and mentions >= args.min_mentions
+                     and (args.multiword or not multi))
         rows.append({
-            "name": name, "category": cat, "source": src,
+            "name": name, "category": cat, "source": src, "multiword": multi,
             "pieces_space": len(sp), "pieces_bare": len(bare),
             "split_space": "|".join(tok.convert_ids_to_tokens(sp)),
+            "split_bare": "|".join(tok.convert_ids_to_tokens(bare)),
             "mentions_books": c_books[name], "mentions_sft": c_sft[name],
             "english_word": english, "gain": (pieces - 1) * mentions, "suggested": suggested,
         })
@@ -164,11 +174,15 @@ def main(argv=None):
     print("pieces (space form): " + ", ".join(f"{k}{'+' if k == 6 else ''}: {hist[k]}" for k in sorted(hist)))
     print(f"English-word names: {sum(r['english_word'] for r in rows)} | already one token: "
           f"{sum(r['pieces_space'] == 1 for r in rows)}")
-    print(f"suggested (>= {args.min_pieces} pieces, >= {args.min_mentions} mentions, not English): {len(sug)} "
-          f"-> {2 * len(sug)} tokens with both forms (of 6,227 unused slots)")
+    print(f"suggested ({'' if args.multiword else 'single-word, '}>= {args.min_pieces} pieces, >= {args.min_mentions} "
+          f"mentions, not English): {len(sug)} -> {2 * len(sug)} tokens with both forms (of 6,227 unused slots)")
     for r in sug[:25]:
-        print(f"  {r['name']:<32} {r['category']:<9} {r['pieces_space']} pieces  "
-              f"{r['mentions_books'] + r['mentions_sft']:>7} mentions  [{r['split_space']}]")
+        print(f"  {r['name']:<22} {r['category']:<9} {r['mentions_books'] + r['mentions_sft']:>7} mentions  "
+              f"\" {r['name']}\" [{r['split_space']}]  \"{r['name']}\" [{r['split_bare']}]")
+    multi = [r for r in rows if r["multiword"] and r["mentions_books"] + r["mentions_sft"] >= args.min_mentions]
+    if multi and not args.multiword:
+        print(f"multi-word names with >= {args.min_mentions} mentions (not suggested; --multiword to include): "
+              + ", ".join(f"{r['name']} [{r['split_space']}]" for r in multi[:10]))
     print(f"wrote {args.out}")
 
 
