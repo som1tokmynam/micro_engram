@@ -36,6 +36,12 @@ class QLoRAPortPlugin(BasePlugin):
         return "micro_engram.axolotl_port.args.QLoRAPortArgs"
 
     def register(self, cfg):
+        import warnings
+
+        # accelerate's gather (the per-step trained-token count with average_tokens_across_devices)
+        # still calls the renamed collective; with warnings on "always" it prints once per rank per step
+        for name in ("all_gather_into_tensor", "reduce_scatter_tensor"):
+            warnings.filterwarnings("ignore", message=rf".*{name}` is deprecated", category=FutureWarning)
         if _on(cfg, "qlora_port_fail_fast") and patches.install_fail_fast():
             LOG.warning("[qlora_port] fail fast: a rank's uncaught error prints and exits (no NCCL hang)")
 
