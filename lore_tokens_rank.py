@@ -20,9 +20,11 @@ Counting: case-sensitive whole-word matches (letters around a match don't count)
 data/books/*.txt and data/combined.jsonl (raw lines). Big files take a few minutes.
 
 "suggested" = a single-word name (no space; multi-word names are listed but only suggested with
---multiword) whose worse form splits into >= --min-pieces tokens, not an English word, mentions >=
---min-mentions. Both splits are shown: the bare form ("Name") matters for names right after a quote
-mark or at a line start, which RP dialogue is full of. The final list is yours to pick: this only ranks.
+--multiword) whose running-text form " Name" splits into >= --min-pieces tokens, not an English word,
+mentions >= --min-mentions. Both splits are shown (the bare form "Name" is the one after a quote mark
+or at a line start); a name whose " Name" is already one token can't get tokens (tribe_tokens.py add
+skips it). Frequent 2-piece names are listed apart. The final list is yours: flip the CSV's
+"suggested" column and pass the CSV to tribe_tokens.py add --names.
 """
 import argparse
 import csv
@@ -147,7 +149,7 @@ def main(argv=None):
     for name, cat, src in names:
         sp = tok(" " + name, add_special_tokens=False).input_ids
         bare = tok(name, add_special_tokens=False).input_ids
-        pieces = max(len(sp), len(bare))
+        pieces = len(sp)  # running text: the form most mentions use; a one-token " Name" is never added
         mentions = c_books[name] + c_sft[name]
         english = name.lower() in eng
         multi = " " in name
@@ -175,10 +177,16 @@ def main(argv=None):
     print(f"English-word names: {sum(r['english_word'] for r in rows)} | already one token: "
           f"{sum(r['pieces_space'] == 1 for r in rows)}")
     print(f"suggested ({'' if args.multiword else 'single-word, '}>= {args.min_pieces} pieces, >= {args.min_mentions} "
-          f"mentions, not English): {len(sug)} -> {2 * len(sug)} tokens with both forms (of 6,227 unused slots)")
+          f"mentions, not English; ' Name' split): {len(sug)} -> {2 * len(sug)} tokens with both forms (of 6,227 unused slots)")
     for r in sug[:25]:
         print(f"  {r['name']:<22} {r['category']:<9} {r['mentions_books'] + r['mentions_sft']:>7} mentions  "
               f"\" {r['name']}\" [{r['split_space']}]  \"{r['name']}\" [{r['split_bare']}]")
+    two = [r for r in rows if r["pieces_space"] == 2 and not r["english_word"] and not r["multiword"]
+           and r["mentions_books"] + r["mentions_sft"] >= 1000]
+    if two and args.min_pieces > 2:
+        print(f"2-piece names with >= 1000 mentions (not suggested; set suggested=True in the CSV to add): "
+              + ", ".join(f"{r['name']} {r['mentions_books'] + r['mentions_sft']} [{r['split_space']}]"
+                          for r in two[:15]))
     multi = [r for r in rows if r["multiword"] and r["mentions_books"] + r["mentions_sft"] >= args.min_mentions]
     if multi and not args.multiword:
         print(f"multi-word names with >= {args.min_mentions} mentions (not suggested; --multiword to include): "

@@ -7,7 +7,12 @@ Llama with spare vocab rows saved in 2 shards, and a tribes.json with 2 dragon t
   3. new rows == the " dragon" / "dragon" rows, in embed_tokens AND lm_head; all other rows equal
   4. the model's shape is unchanged; the untouched shard is hard-linked
   5. tribe_tokens.json maps every id to its text, tribe and source row
-  6. a name that's already a single token, or too few free rows, is refused
+  6. a name that's already a single token, or too few free rows (and no slots), is refused
+  7. slot mode (no spare rows, Llama-style <|reserved_special_token_N|> added tokens; Gemma's <unusedN>
+     vocab keys are the same code): tribes + lore names (--names) take a contiguous run of slots in
+     place (--avoid-ids respected), len(tokenizer) unchanged, the slots become non-special, lore rows
+     = mean of the name's pieces, a name whose " Name" form is one token is skipped, other text
+     tokenizes as before
 """
 import json
 import os
@@ -53,6 +58,74 @@ def make_model(folder, vocab):
     m = LlamaForCausalLM(cfg)
     m.save_pretrained(folder, safe_serialization=True, max_shard_size="20KB")
     return m
+
+
+def load_all(folder):
+    out = {}
+    for f in os.listdir(folder):
+        if f.endswith(".safetensors"):
+            out.update(load_file(os.path.join(folder, f)))
+    return out
+
+
+def slots_case(tmp, tribes):
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    folder = os.path.join(tmp, "slots")
+    os.makedirs(folder)
+    corpus = ["the dragon flew over the sea", "dragon wings and a dragon tail", "a small dragon slept",
+              "the sky was blue", "wings of fire", "the night was dark and cold", "sand and sea and sky"] * 50
+    reserved = [f"<|reserved_special_token_{i}|>" for i in range(12)]
+    tk = Tokenizer(models.BPE())
+    tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tk.decoder = decoders.ByteLevel()
+    tk.train_from_iterator(corpus, trainers.BpeTrainer(vocab_size=300, special_tokens=["<pad>"] + reserved,
+                                                       initial_alphabet=pre_tokenizers.ByteLevel.alphabet()))
+    tok = PreTrainedTokenizerFast(tokenizer_object=tk, pad_token="<pad>")
+    tok.save_pretrained(folder)
+    cfg_path = os.path.join(folder, "tokenizer_config.json")
+    cfg = json.load(open(cfg_path))
+    tj = json.load(open(os.path.join(folder, "tokenizer.json")))
+    cfg["added_tokens_decoder"] = {str(a["id"]): {k: v for k, v in a.items() if k != "id"} for a in tj["added_tokens"]}
+    json.dump(cfg, open(cfg_path, "w"))
+    make_model(folder, len(tok))  # no spare rows
+    names = os.path.join(tmp, "names.txt")
+    open(names, "w").write("# lore\nFlamescale\ndragon\n")  # 'dragon': " dragon" is one token -> skipped
+    out = os.path.join(tmp, "slots_out")
+    p = run("add", "--base", folder, "--tribes", tribes, "--names", names, "--out", out, "--avoid-ids", "1")
+    check("slots: add runs", p.returncode == 0, p.stdout + p.stderr)
+    if p.returncode != 0:
+        return
+    info = json.load(open(os.path.join(out, "tribe_tokens.json")))
+    new = info["tokens"]
+    ids = [e["id"] for e in new]
+    t2 = AutoTokenizer.from_pretrained(out)
+    check("slots: 4 tribe + 2 lore tokens, contiguous, from id 2 (1 avoided), tokenizer length unchanged",
+          info["mode"] == "slots" and len(new) == 6 and ids == list(range(2, 8)) and len(t2) == len(tok)
+          and [e["text"] for e in new][-2:] == [" Flamescale", "Flamescale"], (ids, [e["text"] for e in new]))
+    s = 'Flamescale met the SkyWings; "NightWing!" said Flamescale.'
+    got = t2(s, add_special_tokens=False).input_ids
+    by_text = {e["text"]: e["id"] for e in new}
+    want = [by_text[t] for t in ("Flamescale", " SkyWing", "NightWing", " Flamescale")]
+    check("slots: names are one token each and decode back", all(i in got for i in want)
+          and t2.decode(got) == s, t2.convert_ids_to_tokens(got))
+    dec = t2.added_tokens_decoder
+    check("slots: renamed slots are not special, the others still are",
+          not any(dec[i].special for i in ids) and dec[1].special and dec[9].special)
+    plain = "the night was dark and cold, a dragon slept"
+    check("slots: other text tokenizes as before", t2(plain).input_ids == tok(plain).input_ids)
+    b, o = load_all(folder), load_all(out)
+    for key in ("model.embed_tokens.weight", "lm_head.weight"):
+        mean_ok = all(torch.allclose(o[key][e["id"]], b[key][e["pieces"]].float().mean(0).to(o[key].dtype))
+                      for e in new if e["kind"] != "tribe")
+        rest = torch.ones(len(b[key]), dtype=torch.bool)
+        rest[ids] = False
+        check(f"slots: {key}: lore rows = mean of their pieces, other rows untouched",
+              mean_ok and torch.equal(o[key][rest], b[key][rest]))
+    tc = json.load(open(os.path.join(out, "tokenizer_config.json")))["added_tokens_decoder"]
+    check("slots: tokenizer_config added_tokens_decoder rewritten",
+          tc[str(ids[-1])]["content"] == "Flamescale" and not tc[str(ids[-1])]["special"])
 
 
 def run(*args):
@@ -120,7 +193,7 @@ def main():
         check("untouched shards are hard-linked", others and all(
             os.stat(os.path.join(base, f)).st_ino == os.stat(os.path.join(out, f)).st_ino for f in others), others)
         check("tribe_tokens.json: text, tribe and source row per id",
-              all(set(e) == {"id", "text", "tribe", "from", "init"} for e in new)
+              all(set(e) == {"id", "text", "tribe", "name", "kind", "from", "init"} for e in new)
               and {e["tribe"] for e in new} == {"SkyWing", "NightWing"})
 
         # the Gemma recipe: singular only (a plural = the singular token + "s"), plus an extra name
@@ -141,7 +214,9 @@ def main():
         make_tokenizer(small)
         make_model(small, n0 + 4)
         p = run("add", "--base", small, "--tribes", tribes, "--out", os.path.join(tmp, "small_out"), "--plurals")
-        check("refuses when the model has too few free rows", p.returncode != 0 and "exceed" in p.stdout + p.stderr)
+        check("too few free rows and no <unused> slots: refused", p.returncode != 0
+              and "contiguous free slots" in p.stdout + p.stderr, p.stdout + p.stderr)
+        slots_case(tmp, tribes)
 
         # ---- stage 1 on the singular folder (6 tokens; AllWing never appears in the lore) ----
         sys.path.insert(0, ROOT)

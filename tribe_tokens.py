@@ -1,7 +1,9 @@
 #!/usr/bin/env python
-"""Tribe-name tokens for a model with unused vocab rows (Ripple-65B: 74 rows beyond its tokenizer).
+"""Tribe-name and lore-name tokens in a model's unused vocab rows: rows beyond the tokenizer (Ripple-65B:
+74), or, when there are none (Gemma 4: len(tokenizer) == 262,144), its <unusedN> slots reused in place.
 
   python tribe_tokens.py add    --base <model> --tribes <DatasetGen/configs/tribes.json> --out <s0> --extra AllWing
+                                [--names lore_tokens.csv]   # + the names lore_tokens_rank.py suggested
   python tribe_tokens.py stage1 --base <s0> --dataset <prepared dataset> --out <s1> --steps 300 [--lr --batch ...]
   python tribe_tokens.py show   <s1> --against <s0>   # cos-to-init / rel-move / norm of the new rows
 
@@ -25,10 +27,25 @@ The new folder has the extended tokenizer, the shards holding embed_tokens / lm_
 with the new rows (every other shard hard-linked when on the same disk, else copied), the rest of
 the base files copied, and tribe_tokens.json: {"tokens": [{"id", "text", "tribe", "from"}, ...]}.
 Nothing about the model's shape changes: the new ids must fall inside its existing vocab rows.
+
+Lore names (--names: the CSV of lore_tokens_rank.py, its suggested=True rows, or a text file) get the
+same two forms; a name whose " Name" form is already one token (" Nautilus") is skipped entirely
+(a bare "Nautilus" token alone would also match inside " Nautilus" and split the space off). Their rows
+start as the mean of the form's current pieces (" Darkstalker" = mean of ▁Dark, stalk, er).
+
+Slots: the longest contiguous run of free slots is used from its start, so the new ids stay
+contiguous for stage1 / show (Gemma 4 <unusedN>: 258885..262143, 3,259 ids; Llama 3
+<|reserved_special_token_N|>: 128011..128255, 245 ids). In tokenizer.json each slot becomes the new
+text with the same id (Gemma: vocab key renamed + an added token; Llama: its added token rewritten),
+always normalized=False, special=False. len(tokenizer) doesn't change, so the canon map, engram, vLLM
+and GGUF shapes don't either.
+Text without the names tokenizes exactly as before (checked). Rebuild canon_paper.pt with the new
+tokenizer before an engram run, so the " Name" / "Name" pairs merge like the other words.
 """
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -114,7 +131,99 @@ def write_folder(base, out, weight_map, edit):
         save_file(tensors, out / fname, metadata=meta)
 
 
+def lore_names(path):
+    """[(name, category)] from lore_tokens_rank.py's CSV (rows with suggested=True; edit that column to
+    choose) or a text file (one name per line, # comments ok)."""
+    if str(path).endswith(".csv"):
+        import csv
+        with open(path, newline="", encoding="utf-8") as f:
+            return [(r["name"], r.get("category") or "lore") for r in csv.DictReader(f)
+                    if str(r.get("suggested", "")).strip().lower() in ("true", "1", "yes")]
+    with open(path, encoding="utf-8") as f:
+        return [(ln.strip(), "lore") for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+SLOT = re.compile(r"<unused\d+>|<\|reserved_special_token_\d+\|>")
+
+
+def unused_run(tok_json, n, avoid=()):
+    """(first id, [slot names]) of the longest contiguous run of free slots: Gemma 4's <unusedN> vocab
+    entries (6,227; longest run 258885..262143) or Llama 3's <|reserved_special_token_N|> added tokens
+    (longest run 128011..128255). `avoid`: ids not to use. SystemExit if the run is shorter than n."""
+    vocab = tok_json["model"]["vocab"]
+    if not isinstance(vocab, dict):
+        raise SystemExit("tokenizer.json: vocab is not a dict (not BPE): in-place slots not supported")
+    added = {a["id"]: a["content"] for a in tok_json.get("added_tokens", [])}
+    by_id = {i: k for k, i in vocab.items() if SLOT.fullmatch(k) and (i not in added or added[i] == k)}
+    by_id.update({i: c for i, c in added.items() if SLOT.fullmatch(c)})
+    best, run = [], []
+    for i in sorted(set(by_id) - set(avoid)):
+        run = run + [i] if run and i == run[-1] + 1 else [i]
+        if len(run) > len(best):
+            best = run
+    if len(best) < n:
+        raise SystemExit(f"need {n} contiguous free slots, the longest run has {len(best)}")
+    return best[0], [by_id[i] for i in best[:n]]
+
+
+def fill_slots(tok_json, tok_config, first, slots, texts):
+    """In place, slot k (id first + k) becomes texts[k]: the vocab key renamed if the slot is one
+    (Gemma), the added-token entry rewritten if it is one (Llama), else an added token appended; always
+    normalized=False, special=False (matched on the raw text, like the appended tokens), and the same
+    in tokenizer_config.json's added_tokens_decoder, which transformers re-applies on load."""
+    vocab = tok_json["model"]["vocab"]
+    entry = lambda text, i: {"id": i, "content": text, "single_word": False, "lstrip": False,  # noqa: E731
+                             "rstrip": False, "normalized": False, "special": False}
+    by_id = {a["id"]: a for a in tok_json["added_tokens"]}
+    for k, (slot, text) in enumerate(zip(slots, texts)):
+        i = first + k
+        if vocab.get(text, i) != i or any(a["content"] == text for a in tok_json["added_tokens"]):
+            raise SystemExit(f"{text!r} is already in the tokenizer")
+        if vocab.get(slot) == i:
+            del vocab[slot]
+            vocab[text] = i
+        if i in by_id:
+            by_id[i].update(entry(text, i))
+        else:
+            tok_json["added_tokens"].append(entry(text, i))
+    dec = (tok_config or {}).get("added_tokens_decoder")
+    if dec is not None:
+        for k, text in enumerate(texts):
+            d = entry(text, first + k)
+            del d["id"]
+            dec[str(first + k)] = d
+    special = (tok_config or {}).get("additional_special_tokens")
+    if special:  # a renamed slot must not stay listed as special
+        tok_config["additional_special_tokens"] = [t for t in special if t not in set(slots)]
+
+
+PROBES = ("The{t}.", "\"{b}!\" she said.", "*{b} nods.*", "{b}'s wings", "two{t}s and{t},")
+
+
+def check_forms(tok, new, base_tok):
+    """Every new form must be one token where it occurs (running text, after a quote mark, at line
+    start, possessive, plural), decode back to the same text, and text without the names must
+    tokenize exactly as before."""
+    for e in new:
+        name = e["text"].lstrip(" ")
+        lead = e["text"].startswith(" ")
+        for p in PROBES:
+            if lead != ("{t}" in p):
+                continue
+            s = p.format(t=e["text"], b=name)
+            ids = tok(s, add_special_tokens=False).input_ids
+            if e["id"] not in ids:
+                raise SystemExit(f"{e['text']!r} is not used when tokenizing {s!r}: {tok.convert_ids_to_tokens(ids)}")
+            if tok.decode(ids) != s:
+                raise SystemExit(f"{s!r} decodes as {tok.decode(ids)!r}")
+    plain = "The dragon flew over the sea at dawn; <bos> 'twas 3.14 units, unused tokens aside.\n\n  Done."
+    if tok(plain).input_ids != base_tok(plain).input_ids:
+        raise SystemExit("text without the new names tokenizes differently than before")
+
+
 def add(args):
+    import tempfile
+
     from tokenizers import AddedToken
     from transformers import AutoConfig, AutoTokenizer
 
@@ -122,86 +231,149 @@ def add(args):
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} exists and is not empty")
     tok = AutoTokenizer.from_pretrained(base, trust_remote_code=True)
+    base_tok = AutoTokenizer.from_pretrained(base, trust_remote_code=True)
     cfg = AutoConfig.from_pretrained(base, trust_remote_code=True)
     cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
     V = int(cfg.vocab_size)
     src = {" ": single_id(tok, " dragon"), "": single_id(tok, "dragon")}
 
-    forms = []
-    tribes = tribe_names(args.tribes, args.plurals, args.extra)
+    # (text, tribe or None, lead, name, kind, pieces before)
+    forms, seen, skipped = [], set(), []
+    tribes = tribe_names(args.tribes, args.plurals, args.extra) if args.tribes else []
     for tribe, names in tribes:
         for name in names:
             for lead in (" ", ""):
                 text = lead + name
                 ids = tok(text, add_special_tokens=False).input_ids
-                if len(ids) == 1 and ids[0] < len(tok):
+                if len(ids) == 1:
                     raise SystemExit(f"{text!r} is already a single token ({ids[0]}): nothing to add")
-                forms.append((text, tribe, lead))
-    first = len(tok)
+                if text not in seen:
+                    seen.add(text)
+                    forms.append((text, tribe, lead, name, "tribe", ids))
+    lore = lore_names(args.names) if args.names else []
+    for name, cat in lore:
+        # " Nautilus" already one token: skip the name, the bare form too. Added tokens match on the raw
+        # text, so a bare "Nautilus" alone would also match inside " Nautilus" and split the space off.
+        if len(tok(" " + name, add_special_tokens=False).input_ids) == 1:
+            skipped.append(name)
+            continue
+        for lead in (" ", ""):
+            text = lead + name
+            ids = tok(text, add_special_tokens=False).input_ids
+            if len(ids) > 1 and text not in seen:  # a bare form that is one token already: leave it
+                seen.add(text)
+                forms.append((text, None, lead, name, cat, ids))
+    if not forms:
+        raise SystemExit("nothing to add (no --tribes / --names)")
+
+    tok_json = tok_config = None
+    if len(tok) + len(forms) <= V:  # spare rows beyond the tokenizer (Ripple): append
+        mode, first, slots = "append", len(tok), None
+    else:  # no spare rows (Gemma 4): reuse <unusedN> slots in place
+        with open(base / "tokenizer.json", encoding="utf-8") as f:
+            tok_json = json.load(f)
+        if (base / "tokenizer_config.json").exists():
+            with open(base / "tokenizer_config.json", encoding="utf-8") as f:
+                tok_config = json.load(f)
+        mode = "slots"
+        avoid = {int(i) for i in args.avoid_ids.split(",") if i.strip()}
+        first, slots = unused_run(tok_json, len(forms), avoid)
+    new_ids = set(range(first, first + len(forms)))
     # description init: each tribe's lore text, tokenized BEFORE the new tokens exist
     desc = {}
-    if args.init == "description":
-        lore = dict(lore_texts(args.tribes))
+    if tribes and args.init == "description":
+        texts = dict(lore_texts(args.tribes))
         for tribe, _ in tribes:
-            if tribe in lore:
-                desc[tribe] = [t for t in tok(lore[tribe], add_special_tokens=False).input_ids if t < first]
-    added = tok.add_tokens([AddedToken(t, normalized=False, special=False, lstrip=False, rstrip=False,
-                                       single_word=False) for t, _, _ in forms])
-    if added != len(forms):
-        raise SystemExit(f"tokenizer added {added} of {len(forms)} tokens")
-    if first + added > V:
-        raise SystemExit(f"{added} new tokens from id {first} exceed the model's {V} vocab rows")
-    new = []
-    for i, (text, tribe, lead) in enumerate(forms):
-        tid = tok.convert_tokens_to_ids(text)
-        if tid != first + i:
-            raise SystemExit(f"{text!r} got id {tid}, expected {first + i}")
-        new.append({"id": tid, "text": text, "tribe": tribe, "from": " dragon" if lead else "dragon",
-                    "init": "dragon+description" if tribe in desc else "dragon"})
-    # every form must now tokenize to its own id, also inside running text
-    for e in new:
-        probe = ("The" + e["text"] + ".") if e["text"].startswith(" ") else (e["text"] + ".")
-        ids = tok(probe, add_special_tokens=False).input_ids
-        if e["id"] not in ids:
-            raise SystemExit(f"{e['text']!r} is not used when tokenizing {probe!r}: {tok.convert_ids_to_tokens(ids)}")
+            if tribe in texts:
+                desc[tribe] = [t for t in tok(texts[tribe], add_special_tokens=False).input_ids if t not in new_ids]
 
-    weight_map = load_weight_map(base)
-    emb_key = find_key(weight_map, ("embed_tokens.weight",))
-    head_key = find_key(weight_map, ("lm_head.weight",))
-    if emb_key is None:
-        raise SystemExit("no embed_tokens.weight in the base model")
-    keys = [emb_key] + ([head_key] if head_key else [])  # tied models have no lm_head tensor
+    with tempfile.TemporaryDirectory() as tmp:
+        if mode == "append":
+            added = tok.add_tokens([AddedToken(f[0], normalized=False, special=False, lstrip=False, rstrip=False,
+                                               single_word=False) for f in forms])
+            if added != len(forms):
+                raise SystemExit(f"tokenizer added {added} of {len(forms)} tokens")
+        else:
+            fill_slots(tok_json, tok_config, first, slots, [f[0] for f in forms])
+            for p in base.iterdir():  # chat template, configs... next to the new tokenizer files
+                if p.is_file() and not p.name.endswith((".safetensors", ".bin", ".pt", ".index.json")):
+                    shutil.copy2(p, tmp)
+            with open(Path(tmp) / "tokenizer.json", "w", encoding="utf-8") as f:
+                json.dump(tok_json, f, ensure_ascii=False)
+            if tok_config is not None:
+                with open(Path(tmp) / "tokenizer_config.json", "w", encoding="utf-8") as f:
+                    json.dump(tok_config, f, indent=2, ensure_ascii=False)
+            tok = AutoTokenizer.from_pretrained(tmp, trust_remote_code=True)
+        if len(tok) > V:
+            raise SystemExit(f"tokenizer has {len(tok)} tokens, the model {V} vocab rows")
+        new = []
+        for i, (text, tribe, lead, name, kind, pieces) in enumerate(forms):
+            tid = tok.convert_tokens_to_ids(text)
+            if tid != first + i:
+                raise SystemExit(f"{text!r} got id {tid}, expected {first + i}")
+            e = {"id": tid, "text": text, "tribe": tribe, "name": name, "kind": kind}
+            if kind == "tribe":
+                e.update({"from": " dragon" if lead else "dragon",
+                          "init": "dragon+description" if tribe in desc else "dragon"})
+            else:
+                e.update({"from": "pieces", "init": "mean", "pieces": pieces})
+            new.append(e)
+        check_forms(tok, new, base_tok)
 
-    copy = {e["id"]: src[" " if e["text"].startswith(" ") else ""] for e in new}
+        weight_map = load_weight_map(base)
+        emb_key = find_key(weight_map, ("embed_tokens.weight",))
+        head_key = find_key(weight_map, ("lm_head.weight",))
+        if emb_key is None:
+            raise SystemExit("no embed_tokens.weight in the base model")
+        keys = [emb_key] + ([head_key] if head_key else [])  # tied models have no lm_head tensor
+        copy = {e["id"]: src[" " if e["from"] == " dragon" else ""] for e in new if e["kind"] == "tribe"}
 
-    def init_rows(w):
-        w = _copy_rows(w, copy)
-        if desc:
-            mix_description(w, new, desc, first, args.desc_weight)
-        return w
-    write_folder(base, out, weight_map, {k: init_rows for k in keys})
-    tok.save_pretrained(out)
+        def init_rows(w):
+            w = _copy_rows(w, copy)
+            for e in new:
+                if e["init"] == "mean":  # mean of the name's current pieces (this form's own split)
+                    w[e["id"]] = w[torch.tensor(e["pieces"])].float().mean(0).to(w.dtype)
+            if desc:
+                mix_description(w, new, desc, new_ids, args.desc_weight)
+            return w
+        write_folder(base, out, weight_map, {k: init_rows for k in keys})
+        if mode == "append":
+            tok.save_pretrained(out)
+        else:  # the edited files as they are (save_pretrained could rewrite them differently)
+            for name in ("tokenizer.json", "tokenizer_config.json"):
+                if (Path(tmp) / name).exists():
+                    shutil.copy2(Path(tmp) / name, out / name)
     with open(out / "tribe_tokens.json", "w", encoding="utf-8") as f:
-        json.dump({"base": str(base), "first_id": first, "count": len(new),
-                   "copied_rows": {" dragon": src[" "], "dragon": src[""]}, "tensors": keys,
+        json.dump({"base": str(base), "first_id": first, "count": len(new), "mode": mode,
+                   "slots": slots, "copied_rows": {" dragon": src[" "], "dragon": src[""]}, "tensors": keys,
                    "init": args.init, "desc_weight": args.desc_weight if desc else None, "tokens": new},
                   f, indent=1, ensure_ascii=False)
-    print(f"added {len(new)} tokens (ids {first}..{first + len(new) - 1}) for {len(tribes)} tribes; "
-          f"rows of {', '.join(keys)} from ' dragon' ({src[' ']}) / 'dragon' ({src['']}) -> {out}")
-    if args.init == "description":
-        print(f"  + description (weight {args.desc_weight}) for {len(desc)} tribes"
+    n_tribe = sum(e["kind"] == "tribe" for e in new)
+    print(f"added {len(new)} tokens (ids {first}..{first + len(new) - 1}, {mode}"
+          + (f" {slots[0]}..{slots[-1]}" if slots else "") + f"): {n_tribe} for {len(tribes)} tribes, "
+          f"{len(new) - n_tribe} for {len({e['name'] for e in new if e['kind'] != 'tribe'})} lore names; "
+          f"rows of {', '.join(keys)} -> {out}")
+    if n_tribe:
+        print(f"  tribes: ' dragon' ({src[' ']}) / 'dragon' ({src['']}) rows"
+              + (f" + description (weight {args.desc_weight}) for {len(desc)} tribes" if desc else "")
               + (f"; no lore text, dragon copy only: {[t for t, _ in tribes if t not in desc]}"
-                 if len(desc) < len(tribes) else ""))
+                 if desc and len(desc) < len(tribes) else ""))
+    if len(new) > n_tribe:
+        print("  lore names: mean of each form's current pieces")
+    if skipped:
+        print(f"  skipped, ' Name' is already one token ({len(skipped)}): " + ", ".join(skipped))
     return new
 
 
-def mix_description(w, new, desc, first, weight):
+def mix_description(w, new, desc, new_ids, weight):
     """In place: each new row (already the ' dragon' / 'dragon' copy d) becomes
         |d| * unit((1 - weight) * unit(d) + weight * unit(mean(rows of its description) - mean(all rows)))
     The vocab mean is subtracted so the shared "average token" direction (the, of, ',' ...) cancels
     and what's left is what the description is about; the row keeps the dragon row's norm."""
-    real = w[:first].float()
-    centre = real.mean(0)
+    real = w.float()
+    keep = torch.ones(w.shape[0], dtype=torch.bool)
+    keep[torch.tensor(sorted(new_ids))] = False
+    centre = real[keep].mean(0)
     unit = lambda v: v / v.norm().clamp_min(1e-12)  # noqa: E731
     for e in new:
         ids = desc.get(e["tribe"])
@@ -538,12 +710,14 @@ def show(args):
             sl = f.get_slice(key)
             now = sl[first:first + n]
             if ref is None:
-                init = torch.stack([sl[src[e["from"]]:src[e["from"]] + 1][0] for e in tokens])
+                init = torch.stack([sl[src[e["from"]]:src[e["from"]] + 1][0] if e["from"] in src
+                                    else torch.stack([sl[p:p + 1][0].float() for p in e["pieces"]]).mean(0)
+                                    .to(now.dtype) for e in tokens])
         if ref is not None:
             with safe_open(ref / wm_ref[key], "pt") as f:
                 init = f.get_slice(key)[first:first + n]
         tables.append((label, now, init))
-    print(f"{base} vs " + (str(ref) if ref else "the ' dragon' / 'dragon' rows"))
+    print(f"{base} vs " + (str(ref) if ref else "the rows they were made from"))
     report(tokens, tables)
 
 
@@ -552,7 +726,11 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add", help="add the tribe tokens and initialise their rows from ' dragon' / 'dragon'")
     a.add_argument("--base", required=True)
-    a.add_argument("--tribes", required=True, help="DatasetGen configs/tribes.json")
+    a.add_argument("--tribes", help="DatasetGen configs/tribes.json")
+    a.add_argument("--names", help="lore names: lore_tokens_rank.py's CSV (rows with suggested=True) or a "
+                                   "text file, one name per line")
+    a.add_argument("--avoid-ids", default="", metavar="ID,ID",
+                   help="slot mode: ids to leave free, e.g. '128011,128012' for <think> / </think> on Llama 3")
     a.add_argument("--out", required=True)
     a.add_argument("--plurals", action="store_true", help="also add the plural names (Gemma: singular only)")
     a.add_argument("--extra", action="append", default=[], metavar="NAME",
