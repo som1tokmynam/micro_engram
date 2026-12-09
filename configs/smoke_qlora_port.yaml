@@ -126,7 +126,7 @@ qlora_port_vocab_parallel_head: false     # Ripple / Llama: true (embed + lm_hea
 # frozen. To keep moving them during SFT (the "embeddings + SFT together" plan):
 qlora_port_train_embeddings: false        # input embeddings, fp32 (Gemma: the tied table = also the head)
 qlora_port_train_lm_head: false           # untied models (Ripple/Llama): needed so the model can GENERATE new tokens
-# embedding_lr: 5e-6                      # Axolotl's LR group for *embed_tokens*: keep it far below the LoRA LR
+# embedding_lr: 5e-6                      # Axolotl's LR group for *embed_tokens* AND *lm_head*: far below the LoRA LR
 # After merging: python -m micro_engram.axolotl_port.trainable <output_dir> <merged folder>
 #   (merge_lora.py does this for you)
 

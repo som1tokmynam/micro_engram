@@ -13,8 +13,8 @@ blend of the frozen token embeddings into every layer's values) and/or the input
 - ``apply_base_params(saved_folder, merged_model_folder)`` writes the trained values into a merged
   model's safetensors (``python -m micro_engram.axolotl_port.trainable <saved> <merged>``).
 
-Learning rates: the embeddings use Axolotl's ``embedding_lr`` (Axolotl groups embedding parameters
-itself); ``value_res_lambda`` an ``lr_groups`` entry (``modules: [value_res_lambda]``). Weight decay
+Learning rates: the embeddings and lm_head use Axolotl's ``embedding_lr`` (its group takes every
+parameter named ``embed_tokens`` or ``lm_head``); ``value_res_lambda`` an ``lr_groups`` entry (``modules: [value_res_lambda]``). Weight decay
 on value_res_lambda would pull every blend toward 50/50: keep ``weight_decay: 0``.
 """
 from __future__ import annotations

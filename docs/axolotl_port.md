@@ -220,7 +220,7 @@ re-weight that blend, and training the embeddings lets `e` itself move.
 qlora_port_vocab_parallel_head: true        # needed in practice: shards the trainable embedding
 qlora_port_train_embeddings: true           # input embeddings, fp32, own FSDP unit
 qlora_port_train_value_res_lambda: true     # Ricursive only
-embedding_lr: 5e-6                          # Axolotl's embedding group (any param named *embed_tokens*)
+embedding_lr: 5e-6                          # Axolotl's embedding group: every param named *embed_tokens* or *lm_head*
 lr_groups:
   - name: value_res
     modules: [value_res_lambda]
