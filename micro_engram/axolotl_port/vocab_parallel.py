@@ -175,8 +175,9 @@ def _commit_head_grad(head, shard):
     from torch.distributed.tensor import DTensor
 
     p = head.weight
-    loc = p.to_local()
-    g = shard.dW.div_(shard.world).to(device=loc.device, dtype=p.dtype)
+    # the parameter's own device: under offload_params it is the CPU even where to_local() reports
+    # the GPU (seen with Axolotl's FSDP2 patches), and a .grad must match the parameter's device
+    g = shard.dW.div_(shard.world).to(device=p.device, dtype=p.dtype)
     shard.dW = None
     dt = DTensor.from_local(g, p.device_mesh, p.placements, run_check=False, shape=p.shape, stride=p.stride())
     if p.grad is None:
