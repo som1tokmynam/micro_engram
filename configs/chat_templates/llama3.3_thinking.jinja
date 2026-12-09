@@ -1,0 +1,77 @@
+{#- Llama 3.3 chat template + a thinking block (<think> / </think>: tokens 128011 / 128012 in the
+    tribe_tokens.py "-lore" tokenizer). Stock Llama 3.3 headers and system preamble; tool calling
+    removed (not used).
+
+    Kwargs (apply_chat_template / chat_template_kwargs):
+      enable_thinking   (default true)  false: every shown thinking block is empty and the generation
+                                        prompt pre-fills an empty block, so the model answers directly.
+      preserve_thinking (default true)  true: every assistant turn keeps its thinking block (how the
+                                        RP data is trained and served: all turns, CoT in history).
+                                        false: only turns after the last user message keep it (the
+                                        Gemma / Qwen stock behaviour); earlier turns show the answer only.
+
+    An assistant turn's thinking comes from message.reasoning_content (or message.reasoning), or from
+    the content itself when it starts with <think>...</think> (SillyTavern "Always keep CoT in
+    history" sends it inline): both render the same. Shown,
+    a turn is:  <think>\nREASONING\n</think>\n\nANSWER<|eot_id|>
+    The generation prompt ends with "<think>\n" (or the whole empty block when thinking is off), so
+    rendering the first turns + generation prompt is a prefix of rendering the whole conversation
+    (what Axolotl and micro_engram.train use to find the trained spans). With preserve_thinking false
+    that only holds for the last turn: train with preserve_thinking true. -#}
+{{- bos_token }}
+{%- set enable_thinking = enable_thinking | default(true) %}
+{%- set preserve_thinking = preserve_thinking | default(true) %}
+{%- if not date_string is defined %}
+    {%- set date_string = "26 Jul 2024" %}
+{%- endif %}
+
+{#- System message: the first message if it is one #}
+{%- if messages and messages[0]['role'] == 'system' %}
+    {%- set system_message = messages[0]['content'] | trim %}
+    {%- set messages = messages[1:] %}
+{%- else %}
+    {%- set system_message = "" %}
+{%- endif %}
+{{- "<|start_header_id|>system<|end_header_id|>\n\n" }}
+{{- "Cutting Knowledge Date: December 2023\n" }}
+{{- "Today Date: " + date_string + "\n\n" }}
+{{- system_message }}
+{{- "<|eot_id|>" }}
+
+{#- Index of the last user message: turns after it always keep their thinking #}
+{%- set ns = namespace(last_user=-1) %}
+{%- for message in messages %}
+    {%- if message['role'] == 'user' %}
+        {%- set ns.last_user = loop.index0 %}
+    {%- endif %}
+{%- endfor %}
+
+{%- for message in messages %}
+    {%- if message['role'] == 'assistant' %}
+        {%- set content = message['content'] | trim %}
+        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' %}
+        {%- if not reasoning and content.startswith('<think>') and '</think>' in content %}
+            {#- thinking sent inline in the content (SillyTavern "Always keep CoT in history") #}
+            {%- set reasoning = content.split('</think>')[0][7:] %}
+            {%- set content = content.split('</think>')[1:] | join('</think>') | trim %}
+        {%- endif %}
+        {%- set reasoning = (reasoning | trim) if enable_thinking else '' %}
+        {{- '<|start_header_id|>assistant<|end_header_id|>\n\n' }}
+        {%- if preserve_thinking or loop.index0 > ns.last_user %}
+            {{- '<think>\n' + reasoning + '\n</think>\n\n' }}
+        {%- endif %}
+        {{- content + '<|eot_id|>' }}
+    {%- elif message['role'] in ['user', 'system'] %}
+        {{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] | trim + '<|eot_id|>' }}
+    {%- else %}
+        {{- raise_exception('Unexpected message role: ' + message['role']) }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|start_header_id|>assistant<|end_header_id|>\n\n' }}
+    {%- if enable_thinking %}
+        {{- '<think>\n' }}
+    {%- else %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- endif %}
+{%- endif %}
