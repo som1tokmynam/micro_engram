@@ -2,23 +2,24 @@
 """Tribe-name tokens for a model with unused vocab rows (Ripple-65B: 74 rows beyond its tokenizer).
 
   python tribe_tokens.py add    --base <model> --tribes <DatasetGen/configs/tribes.json> --out <s0> --extra AllWing
-  python tribe_tokens.py stage1 --base <s0> --tribes <tribes.json> --out <s1> [--lr --epochs --batch ...]
-  python tribe_tokens.py show   <folder>    # cos-to-init / rel-move / norm of the new rows
+  python tribe_tokens.py stage1 --base <s0> --dataset <prepared dataset> --out <s1> --steps 300 [--lr --batch ...]
+  python tribe_tokens.py show   <s1> --against <s0>   # cos-to-init / rel-move / norm of the new rows
 
-Step 1 of the recipe used on Gemma 4 31B (28 tokens there: 14 singular names x 2 forms): every
-dragon tribe's singular name (e.g. SkyWing; --plurals adds SkyWings, --extra adds names not in the
-file, e.g. AllWing) becomes an atomic token in two forms, " SkyWing" (running text) and "SkyWing"
-(line start, after a quote...). Each new token's rows are copied from an existing token:
-" dragon" for the space forms, "dragon" for the bare forms, in the input embedding AND the output
-head when they are separate (Ripple is untied). Stage 1 (training only the new rows on the tribes'
-lore text, the model frozen in NF4) then turns the copies of "dragon" into tribes; stage 2 is the
-usual QLoRA SFT on the stage-1 folder.
+The recipe used on Gemma 4 31B (28 tokens there: 14 singular names x 2 forms). add: every dragon
+tribe's singular name (e.g. SkyWing; --plurals adds SkyWings, --extra adds names not in the file,
+e.g. AllWing) becomes an atomic token in two forms, " SkyWing" (running text) and "SkyWing" (line
+start, after a quote...). Each new token's rows, in the input embedding AND the output head when
+they are separate (Ripple is untied), start as the " dragon" (space forms) / "dragon" (bare forms)
+row, mixed (--init description, default) with the direction of the tribe's lore text from
+tribes.json instead of noise; names without lore (AllWing) stay plain dragon copies.
 
-stage1: the rows are fp32 copies spliced in by forward hooks (embedding output where a new id is
-the input, logits columns of the new ids), so nothing else gets gradients or optimizer state. The
-loss is the plain causal LM loss over each lore text. The output folder is the input folder with
-the trained rows (rounded to the checkpoint dtype) in the embed_tokens / lm_head shards; the exact
-fp32 rows are kept in tribe_rows_stage1_fp32.pt.
+stage1: only the new rows train, the model frozen in NF4, on the real SFT dataset (Gemma: 300
+steps) or on the lore texts (--tribes). The rows are fp32 copies spliced in by forward hooks
+(embedding output where a new id is the input, logits columns of the new ids), so nothing else
+gets gradients or optimizer state; the loss is the causal LM loss on the dataset's trained labels,
+its logits built in chunks. The output folder is the input folder with the trained rows (rounded
+to the checkpoint dtype) in the embed_tokens / lm_head shards; the exact fp32 rows and their
+initial values are kept in tribe_rows_stage1_fp32.pt. Stage 2 is the usual QLoRA SFT on it.
 
 The new folder has the extended tokenizer, the shards holding embed_tokens / lm_head rewritten
 with the new rows (every other shard hard-linked when on the same disk, else copied), the rest of
@@ -137,6 +138,13 @@ def add(args):
                     raise SystemExit(f"{text!r} is already a single token ({ids[0]}): nothing to add")
                 forms.append((text, tribe, lead))
     first = len(tok)
+    # description init: each tribe's lore text, tokenized BEFORE the new tokens exist
+    desc = {}
+    if args.init == "description":
+        lore = dict(lore_texts(args.tribes))
+        for tribe, _ in tribes:
+            if tribe in lore:
+                desc[tribe] = [t for t in tok(lore[tribe], add_special_tokens=False).input_ids if t < first]
     added = tok.add_tokens([AddedToken(t, normalized=False, special=False, lstrip=False, rstrip=False,
                                        single_word=False) for t, _, _ in forms])
     if added != len(forms):
@@ -148,7 +156,8 @@ def add(args):
         tid = tok.convert_tokens_to_ids(text)
         if tid != first + i:
             raise SystemExit(f"{text!r} got id {tid}, expected {first + i}")
-        new.append({"id": tid, "text": text, "tribe": tribe, "from": " dragon" if lead else "dragon"})
+        new.append({"id": tid, "text": text, "tribe": tribe, "from": " dragon" if lead else "dragon",
+                    "init": "dragon+description" if tribe in desc else "dragon"})
     # every form must now tokenize to its own id, also inside running text
     for e in new:
         probe = ("The" + e["text"] + ".") if e["text"].startswith(" ") else (e["text"] + ".")
@@ -163,18 +172,44 @@ def add(args):
         raise SystemExit("no embed_tokens.weight in the base model")
     keys = [emb_key] + ([head_key] if head_key else [])  # tied models have no lm_head tensor
 
-    rows = {}
-    for k in keys:
-        rows[k] = {e["id"]: src[" " if e["text"].startswith(" ") else ""] for e in new}
-    write_folder(base, out, weight_map, {k: (lambda w, r=rows[k]: _copy_rows(w, r)) for k in keys})
+    copy = {e["id"]: src[" " if e["text"].startswith(" ") else ""] for e in new}
+
+    def init_rows(w):
+        w = _copy_rows(w, copy)
+        if desc:
+            mix_description(w, new, desc, first, args.desc_weight)
+        return w
+    write_folder(base, out, weight_map, {k: init_rows for k in keys})
     tok.save_pretrained(out)
     with open(out / "tribe_tokens.json", "w", encoding="utf-8") as f:
         json.dump({"base": str(base), "first_id": first, "count": len(new),
-                   "copied_rows": {" dragon": src[" "], "dragon": src[""]}, "tensors": keys, "tokens": new},
+                   "copied_rows": {" dragon": src[" "], "dragon": src[""]}, "tensors": keys,
+                   "init": args.init, "desc_weight": args.desc_weight if desc else None, "tokens": new},
                   f, indent=1, ensure_ascii=False)
     print(f"added {len(new)} tokens (ids {first}..{first + len(new) - 1}) for {len(tribes)} tribes; "
-          f"rows of {', '.join(keys)} copied from ' dragon' ({src[' ']}) / 'dragon' ({src['']}) -> {out}")
+          f"rows of {', '.join(keys)} from ' dragon' ({src[' ']}) / 'dragon' ({src['']}) -> {out}")
+    if args.init == "description":
+        print(f"  + description (weight {args.desc_weight}) for {len(desc)} tribes"
+              + (f"; no lore text, dragon copy only: {[t for t, _ in tribes if t not in desc]}"
+                 if len(desc) < len(tribes) else ""))
     return new
+
+
+def mix_description(w, new, desc, first, weight):
+    """In place: each new row (already the ' dragon' / 'dragon' copy d) becomes
+        |d| * unit((1 - weight) * unit(d) + weight * unit(mean(rows of its description) - mean(all rows)))
+    The vocab mean is subtracted so the shared "average token" direction (the, of, ',' ...) cancels
+    and what's left is what the description is about; the row keeps the dragon row's norm."""
+    real = w[:first].float()
+    centre = real.mean(0)
+    unit = lambda v: v / v.norm().clamp_min(1e-12)  # noqa: E731
+    for e in new:
+        ids = desc.get(e["tribe"])
+        if not ids:
+            continue
+        d = w[e["id"]].float()
+        m = real[torch.tensor(ids)].mean(0) - centre
+        w[e["id"]] = (d.norm() * unit((1 - weight) * unit(d) + weight * unit(m))).to(w.dtype)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -268,9 +303,75 @@ def _max_memory(spec):
     return out
 
 
+def _decoder(model):
+    for name in ("model", "transformer"):
+        m = getattr(model, name, None)
+        if isinstance(m, torch.nn.Module):
+            return m
+    raise SystemExit(f"can't find the decoder of {type(model).__name__}")
+
+
+def seq_loss(model, ids, labels, first, n, chunk=1024):
+    """Summed next-token NLL of one sequence (labels -100 = ignored), the logits built `chunk`
+    positions at a time and recomputed in backward, so the full [T, vocab] matrix never exists.
+    Returns (loss_sum tensor, count, nll_sum on new-token targets, count of new-token targets)."""
+    from torch.utils.checkpoint import checkpoint
+
+    dec, head = _decoder(model), model.get_output_embeddings()
+    dev = model.get_input_embeddings().weight.device
+    x = torch.as_tensor(ids).long().unsqueeze(0).to(dev)
+    h = dec(input_ids=x, use_cache=False)[0][0, :-1]
+    y = torch.as_tensor(labels).long()[1:].to(h.device)
+
+    def part(hc, yc):
+        nll = torch.nn.functional.cross_entropy(head(hc.unsqueeze(0))[0].float(), yc.to(hc.device),
+                                                reduction="none", ignore_index=-100)
+        return nll
+
+    total, cnt, new_sum, new_cnt = None, 0, 0.0, 0
+    for s in range(0, y.shape[0], chunk):
+        yc = y[s:s + chunk]
+        keep = yc != -100
+        if not keep.any():
+            continue
+        nll = checkpoint(part, h[s:s + chunk], yc, use_reentrant=False) if h.requires_grad else part(h[s:s + chunk], yc)
+        ssum = nll.sum()
+        total = ssum if total is None else total + ssum.to(total.device)
+        cnt += int(keep.sum())
+        m = (yc >= first) & (yc < first + n)
+        if m.any():
+            new_sum += nll.detach()[m.to(nll.device)].sum().item()
+            new_cnt += int(m.sum())
+    return total, cnt, new_sum, new_cnt
+
+
+def load_examples(args, tok, first, n):
+    """[(name, input_ids, labels)] from an Axolotl prepared dataset (--dataset) or the lore texts."""
+    if args.dataset:
+        from datasets import load_from_disk
+        ds = load_from_disk(args.dataset)
+        if hasattr(ds, "keys"):
+            ds = ds[list(ds.keys())[0]]
+        cols = ["input_ids"] + (["labels"] if "labels" in ds.column_names else [])
+        out = []
+        for i, row in enumerate(ds.select_columns(cols)):
+            ids = torch.tensor(row["input_ids"][:args.max_len], dtype=torch.int32)
+            lab = torch.tensor(row["labels"][:args.max_len], dtype=torch.int32) if "labels" in row else ids
+            out.append((f"row{i}", ids, lab))
+        return out
+    out = []
+    for name, text in lore_texts(args.tribes, args.species):
+        ids = tok(text, add_special_tokens=True, truncation=True, max_length=args.max_len).input_ids
+        ids = torch.tensor(ids, dtype=torch.int32)
+        out.append((name, ids, ids))
+    return out
+
+
 def stage1(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
+    if bool(args.dataset) == bool(args.tribes):
+        raise SystemExit("give exactly one of --dataset (prepared SFT data) or --tribes (lore texts)")
     base, out = Path(args.base), Path(args.out)
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} exists and is not empty")
@@ -289,21 +390,34 @@ def stage1(args):
     H0 = rows_of(keys[1]) if len(keys) > 1 else None
 
     tok = AutoTokenizer.from_pretrained(base, trust_remote_code=True)
-    texts = lore_texts(args.tribes, args.species)
-    if not texts:
-        raise SystemExit(f"no lore text in {args.tribes}")
-    seqs, seen = [], torch.zeros(n, dtype=torch.long)
-    for name, text in texts:
-        ids = tok(text, add_special_tokens=True, truncation=True, max_length=args.max_len).input_ids
-        seqs.append((name, ids))
-        for t in ids:
-            if first <= t < first + n:
-                seen[t - first] += 1
-    print(f"{len(seqs)} lore texts, {sum(len(x) for _, x in seqs)} tokens; new-token occurrences:")
-    print("  " + ", ".join(f"{e['text'].replace(' ', '▁')}={seen[i].item()}" for i, e in enumerate(tokens)))
-    unseen = [e["text"] for i, e in enumerate(tokens) if seen[i] == 0]
+    examples = load_examples(args, tok, first, n)
+    if not examples:
+        raise SystemExit("no training text")
+    seen_in = torch.zeros(n, dtype=torch.long)    # as an input (moves the embedding row)
+    seen_out = torch.zeros(n, dtype=torch.long)   # as a trained target (pulls the head row up)
+    has = []
+    for _, ids, lab in examples:
+        t = ids.long()
+        m = (t >= first) & (t < first + n)
+        has.append(bool(m.any()))
+        seen_in += torch.bincount(t[m] - first, minlength=n)
+        l = lab.long()
+        m = (l >= first) & (l < first + n)
+        seen_out += torch.bincount(l[m] - first, minlength=n)
+    src = "dataset " + str(args.dataset) if args.dataset else "lore of " + str(args.tribes)
+    print(f"{len(examples)} sequences from {src}, {sum(len(x) for _, x, _ in examples):,} tokens, "
+          f"{sum(has)} with a tribe token. Occurrences (input / trained target):")
+    print("  " + ", ".join(f"{e['text'].replace(' ', '▁')}={seen_in[i].item()}/{seen_out[i].item()}"
+                           for i, e in enumerate(tokens)))
+    if seen_in.sum() == 0:
+        raise SystemExit("no tribe token in the data: tokenize the dataset with this folder's tokenizer "
+                         "(Axolotl base_model / tokenizer = the 'add' output, new dataset_prepared_path)")
+    unseen = [e["text"] for i, e in enumerate(tokens) if seen_in[i] == 0]
     if unseen:
-        print(f"  never in the lore (embedding rows won't move, lm_head rows only get pushed down): {unseen}")
+        print(f"  never an input (embedding row won't move, head row only gets pushed down): {unseen}")
+    if args.tribe_rows_only:
+        examples = [ex for ex, h in zip(examples, has) if h]
+        print(f"  --tribe-rows-only: training on the {len(examples)} sequences holding a tribe token")
 
     cuda = torch.cuda.is_available() and not args.cpu
     kw = dict(trust_remote_code=True, low_cpu_mem_usage=True,
@@ -328,51 +442,57 @@ def stage1(args):
     rows = NewRows(model, first, E0, H0)
     params = [rows.E] + ([rows.H] if rows.H is not None else [])
     opt = torch.optim.AdamW(params, lr=args.lr, betas=(0.9, 0.99), weight_decay=0.0)
-    dev = model.get_input_embeddings().weight.device
 
-    steps_per_epoch = -(-len(seqs) // args.batch)
-    total = steps_per_epoch * args.epochs
+    per_epoch = -(-len(examples) // args.batch)
+    total = args.steps or per_epoch * args.epochs
     warm = min(args.warmup, total)
+    log_every = args.log_every or (per_epoch if not args.dataset else 10)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / max(warm, 1)))
     g = torch.Generator().manual_seed(args.seed)
     print(f"training {n} rows of {' + '.join(keys)} ({sum(p.numel() for p in params):,} params, fp32): "
-          f"{args.epochs} epochs x {steps_per_epoch} steps of {args.batch} texts, lr {args.lr}, warmup {warm}")
-    step, tot, cnt, new_tot, new_cnt = 0, 0.0, 0, 0.0, 0
-    for epoch in range(args.epochs):
-        order = torch.randperm(len(seqs), generator=g).tolist()
-        tot, cnt, new_tot, new_cnt, gn = 0.0, 0, 0.0, 0, None
-        for b0 in range(0, len(order), args.batch):
-            batch = [seqs[i][1] for i in order[b0:b0 + args.batch]]
-            ntok = sum(len(x) - 1 for x in batch)
-            for ids in batch:
-                x = torch.tensor([ids], device=dev)
-                logits = model(input_ids=x, use_cache=False).logits[0, :-1].float()
-                y = x[0, 1:].to(logits.device)
-                nll = torch.nn.functional.cross_entropy(logits, y, reduction="none")
-                (nll.sum() / ntok).backward()
-                tot += nll.sum().item()
-                cnt += nll.numel()
-                m = (y >= first) & (y < first + n)
-                new_tot += nll[m].sum().item()
-                new_cnt += int(m.sum().item())
-                del logits, nll
-            if args.clip > 0:
-                gn = torch.nn.utils.clip_grad_norm_(params, args.clip)
-            opt.step()
-            sched.step()
-            opt.zero_grad(set_to_none=True)
-            step += 1
-        _, rel_e, _ = _row_stats(rows.E.detach(), E0)
-        msg = f"epoch {epoch + 1}/{args.epochs} step {step}: loss {tot / cnt:.4f}"
-        if new_cnt:
-            msg += f" | on tribe tokens {new_tot / new_cnt:.4f} (n={new_cnt})"
-        msg += f" | embed rel-move {rel_e.mean():.4f}"
-        if rows.H is not None:
-            _, rel_h, _ = _row_stats(rows.H.detach(), H0)
-            msg += f" | head rel-move {rel_h.mean():.4f}"
-        if gn is not None:
-            msg += f" | grad norm {gn:.3g}"
-        print(msg, flush=True)
+          f"{total} steps of {args.batch} sequences (~{total * args.batch / len(examples):.2f} epochs), "
+          f"lr {args.lr}, warmup {warm}", flush=True)
+    order, pos = [], 0
+    tot = cnt = new_tot = new_cnt = 0
+    gn = None
+    hist = []
+    for step in range(1, total + 1):
+        batch = []
+        while len(batch) < args.batch:
+            if pos >= len(order):
+                order, pos = torch.randperm(len(examples), generator=g).tolist(), 0
+            batch.append(examples[order[pos]])
+            pos += 1
+        ntok = sum(int((lab[1:] != -100).sum()) for _, _, lab in batch)
+        for _, ids, lab in batch:
+            loss, c, ns, nc = seq_loss(model, ids, lab, first, n, args.loss_chunk)
+            if loss is None:
+                continue
+            (loss / max(ntok, 1)).backward()
+            tot += loss.item()
+            cnt += c
+            new_tot += ns
+            new_cnt += nc
+        if args.clip > 0:
+            gn = torch.nn.utils.clip_grad_norm_(params, args.clip)
+        opt.step()
+        sched.step()
+        opt.zero_grad(set_to_none=True)
+        if step % log_every == 0 or step == total:
+            _, rel_e, _ = _row_stats(rows.E.detach(), E0)
+            msg = f"step {step}/{total}: loss {tot / max(cnt, 1):.4f}"
+            if new_cnt:
+                msg += f" | on tribe tokens {new_tot / new_cnt:.4f} (n={new_cnt})"
+            msg += f" | embed rel-move {rel_e.mean():.4f}"
+            if rows.H is not None:
+                _, rel_h, _ = _row_stats(rows.H.detach(), H0)
+                msg += f" | head rel-move {rel_h.mean():.4f}"
+            if gn is not None:
+                msg += f" | grad norm {gn:.3g}"
+            print(msg, flush=True)
+            hist.append({"step": step, "loss": tot / max(cnt, 1),
+                         "loss_tribe_tokens": new_tot / new_cnt if new_cnt else None})
+            tot = cnt = new_tot = new_cnt = 0
 
     E = rows.E.detach().cpu()
     H = None if rows.H is None else rows.H.detach().cpu()
@@ -389,33 +509,41 @@ def stage1(args):
         w[first:first + n] = r.to(w.dtype)
         return w
     write_folder(base, out, weight_map, {k: (lambda w, r=r: put(w, r)) for k, r in new_rows.items()})
-    torch.save({"first_id": first, "tokens": tokens, "rows": new_rows}, out / "tribe_rows_stage1_fp32.pt")
+    torch.save({"first_id": first, "tokens": tokens, "rows": new_rows, "init_rows": {keys[0]: E0, **(
+        {keys[1]: H0} if H is not None else {})}}, out / "tribe_rows_stage1_fp32.pt")
     info = dict(info)
-    info["stage1"] = {"from": str(base), "tribes": str(args.tribes), "texts": len(seqs), "epochs": args.epochs,
-                      "batch": args.batch, "lr": args.lr, "warmup": warm, "max_len": args.max_len,
-                      "species": args.species, "last_epoch_loss": tot / cnt,
-                      "last_epoch_loss_tribe_tokens": (new_tot / new_cnt) if new_cnt else None}
+    info["stage1"] = {"from": str(base), "data": str(args.dataset or args.tribes), "sequences": len(examples),
+                      "steps": total, "batch": args.batch, "lr": args.lr, "warmup": warm, "max_len": args.max_len,
+                      "tribe_rows_only": args.tribe_rows_only, "log": hist}
     with open(out / "tribe_tokens.json", "w", encoding="utf-8") as f:
         json.dump(info, f, indent=1, ensure_ascii=False)
     print(f"\nwrote {out}: rows in {', '.join(sorted({weight_map[k] for k in new_rows}))} "
-          f"(exact fp32 rows in tribe_rows_stage1_fp32.pt)")
+          f"(exact fp32 rows + their init in tribe_rows_stage1_fp32.pt)")
     return E, H
 
 
 def show(args):
-    """How far a folder's new rows are from their ' dragon' / 'dragon' source rows."""
+    """How far a folder's new rows are from their initial rows: those of --against (e.g. the 'add'
+    output a stage-1 folder was trained from), else the ' dragon' / 'dragon' rows they were made from."""
     base = Path(args.model)
     with open(base / "tribe_tokens.json", encoding="utf-8") as f:
         info = json.load(f)
     tokens, first, keys, src = info["tokens"], info["first_id"], info["tensors"], info["copied_rows"]
     n, wm = len(tokens), load_weight_map(base)
+    ref = Path(args.against) if args.against else None
+    wm_ref = load_weight_map(ref) if ref else None
     tables = []
     for label, key in zip(("embed", "head"), keys):
         with safe_open(base / wm[key], "pt") as f:
             sl = f.get_slice(key)
             now = sl[first:first + n]
-            init = torch.stack([sl[src[e["from"]]:src[e["from"]] + 1][0] for e in tokens])
+            if ref is None:
+                init = torch.stack([sl[src[e["from"]]:src[e["from"]] + 1][0] for e in tokens])
+        if ref is not None:
+            with safe_open(ref / wm_ref[key], "pt") as f:
+                init = f.get_slice(key)[first:first + n]
         tables.append((label, now, init))
+    print(f"{base} vs " + (str(ref) if ref else "the ' dragon' / 'dragon' rows"))
     report(tokens, tables)
 
 
@@ -429,17 +557,27 @@ def main(argv=None):
     a.add_argument("--plurals", action="store_true", help="also add the plural names (Gemma: singular only)")
     a.add_argument("--extra", action="append", default=[], metavar="NAME",
                    help="a name not in tribes.json, e.g. AllWing (repeatable)")
-    t = sub.add_parser("stage1", help="train only the new rows on the tribes' lore text, model frozen")
+    a.add_argument("--init", choices=("description", "dragon"), default="description",
+                   help="description: the dragon row mixed with the tribe's lore text (default); dragon: plain copy")
+    a.add_argument("--desc-weight", type=float, default=0.5,
+                   help="share of the description direction in the initial row (0 = dragon copy)")
+    t = sub.add_parser("stage1", help="train only the new rows (model frozen) on the SFT dataset or the lore")
     t.add_argument("--base", required=True, help="folder written by 'add' (has tribe_tokens.json)")
-    t.add_argument("--tribes", required=True, help="DatasetGen configs/tribes.json (lore texts)")
     t.add_argument("--out", required=True)
-    t.add_argument("--species", action="store_true", help="also the non_dragon_species lore")
-    t.add_argument("--epochs", type=int, default=20)
-    t.add_argument("--batch", type=int, default=4, help="lore texts per optimizer step")
+    t.add_argument("--dataset", help="Axolotl prepared dataset (load_from_disk; input_ids + labels), "
+                                     "tokenized with the 'add' folder's tokenizer")
+    t.add_argument("--tribes", help="instead of --dataset: train on the lore texts of this tribes.json")
+    t.add_argument("--species", action="store_true", help="with --tribes: also the non_dragon_species lore")
+    t.add_argument("--tribe-rows-only", action="store_true", help="only sequences holding a tribe token")
+    t.add_argument("--steps", type=int, default=0, help="optimizer steps (Gemma: 300); 0 = --epochs")
+    t.add_argument("--epochs", type=int, default=20, help="when --steps is 0")
+    t.add_argument("--batch", type=int, default=4, help="sequences per optimizer step")
     t.add_argument("--lr", type=float, default=1e-4)
     t.add_argument("--warmup", type=int, default=5, help="optimizer steps")
     t.add_argument("--clip", type=float, default=1.0, help="grad-norm clip (0 = off)")
-    t.add_argument("--max-len", type=int, default=2048)
+    t.add_argument("--max-len", type=int, default=8192, help="longer sequences are cut")
+    t.add_argument("--loss-chunk", type=int, default=1024, help="positions per logits chunk")
+    t.add_argument("--log-every", type=int, default=0, help="steps (0 = every epoch / 10 steps)")
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--max-memory", default="", help="e.g. '0=20GiB,1=22GiB,2=22GiB' for device_map=auto")
     t.add_argument("--attn", default="sdpa", help="attn_implementation ('' = model default)")
@@ -448,6 +586,7 @@ def main(argv=None):
     t.add_argument("--cpu", action="store_true")
     w = sub.add_parser("show", help="cos-to-init / rel-move / norm of a folder's new rows vs ' dragon' / 'dragon'")
     w.add_argument("model")
+    w.add_argument("--against", help="compare with this folder's rows (e.g. the 'add' output)")
     args = ap.parse_args(argv)
     {"add": add, "stage1": stage1, "show": show}[args.cmd](args)
 

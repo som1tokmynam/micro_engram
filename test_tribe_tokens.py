@@ -78,7 +78,7 @@ def main():
                                             "lore": {"title": "NightWings", "text": lore["NightWing"]}},
                               "Scavenger": {"names": ["scavenger"], "dragon": False}}}, open(tribes, "w"))
         out = os.path.join(tmp, "out")
-        p = run("add", "--base", base, "--tribes", tribes, "--out", out, "--plurals")
+        p = run("add", "--base", base, "--tribes", tribes, "--out", out, "--plurals", "--init", "dragon")
         check("add runs", p.returncode == 0, p.stdout[-600:] + p.stderr[-1500:])
         if p.returncode:
             sys.exit(1)
@@ -120,7 +120,7 @@ def main():
         check("untouched shards are hard-linked", others and all(
             os.stat(os.path.join(base, f)).st_ino == os.stat(os.path.join(out, f)).st_ino for f in others), others)
         check("tribe_tokens.json: text, tribe and source row per id",
-              all(set(e) == {"id", "text", "tribe", "from"} for e in new)
+              all(set(e) == {"id", "text", "tribe", "from", "init"} for e in new)
               and {e["tribe"] for e in new} == {"SkyWing", "NightWing"})
 
         # the Gemma recipe: singular only (a plural = the singular token + "s"), plus an extra name
@@ -170,6 +170,40 @@ def main():
         check("nothing else gets a gradient", all(p.grad is None for p in m0.parameters()))
         rows.remove()
 
+        # ---- description init (default of add): dragon row mixed with the tribe's lore direction ----
+        tok_s = {e["text"]: e for e in info_s["tokens"]}
+        for key in ("model.embed_tokens.weight", "lm_head.weight"):
+            def row(t):
+                return s0[key][tok_s[t]["id"]]
+            dsp, dbare = b[key][d_sp], b[key][d_bare]
+            cos = torch.nn.functional.cosine_similarity
+            check(f"{key}: tribes with lore start near their dragon row (not a copy), same norm",
+                  all(0.3 < cos(row(t), d, dim=0) < 0.999 and torch.isclose(row(t).norm(), d.norm(), rtol=1e-4)
+                      for t, d in ((" SkyWing", dsp), ("SkyWing", dbare), (" NightWing", dsp), ("NightWing", dbare))),
+                  [(t, round(cos(row(t), dsp if t[0] == " " else dbare, dim=0).item(), 3)) for t in tok_s])
+            check(f"{key}: SkyWing and NightWing start apart; AllWing (no lore) is the plain dragon copy",
+                  not torch.allclose(row(" SkyWing"), row(" NightWing"))
+                  and torch.equal(row(" AllWing"), dsp) and torch.equal(row("AllWing"), dbare))
+        check("tribe_tokens.json records the init", info_s["init"] == "description"
+              and tok_s[" SkyWing"]["init"] == "dragon+description" and tok_s[" AllWing"]["init"] == "dragon")
+
+        # ---- chunked loss == full-logits loss, same gradient ----
+        rows = tt.NewRows(m0, first, E0, H0)
+        ids = x[0].tolist()
+        lab = [-100] * 5 + ids[5:]
+        tot, c, _, _ = tt.seq_loss(m0, ids, lab, first, n, chunk=3)
+        tot.backward()
+        gE, gH = rows.E.grad.clone(), rows.H.grad.clone()
+        rows.E.grad = rows.H.grad = None
+        full = torch.nn.functional.cross_entropy(m0(input_ids=x).logits[0, :-1].float(), torch.tensor(lab[1:]),
+                                                 reduction="sum", ignore_index=-100)
+        full.backward()
+        check("chunked loss (chunk=3, masked labels) == full-logits loss, same count and gradients",
+              torch.allclose(tot, full, rtol=1e-5) and c == sum(t != -100 for t in lab[1:])
+              and torch.allclose(gE, rows.E.grad, atol=1e-6) and torch.allclose(gH, rows.H.grad, atol=1e-6),
+              (tot.item(), full.item()))
+        rows.remove()
+
         out_1 = os.path.join(tmp, "s1")
         p = run("stage1", "--base", out_s, "--tribes", tribes, "--out", out_1, "--cpu", "--epochs", "8", "--batch", "1",
                 "--lr", "3e-2", "--warmup", "1")
@@ -177,7 +211,7 @@ def main():
         if p.returncode:
             print(p.stdout, p.stderr)
             sys.exit(1)
-        losses = [float(l.split("loss ")[1].split()[0]) for l in p.stdout.splitlines() if l.startswith("epoch ")]
+        losses = [float(l.split("loss ")[1].split()[0]) for l in p.stdout.splitlines() if l.startswith("step ")]
         check("loss goes down", len(losses) == 8 and losses[-1] < losses[0], losses)
         s1 = load_all(out_1)
         aw = [i for i, e in enumerate(info_s["tokens"]) if "AllWing" in e["text"]]
@@ -196,14 +230,48 @@ def main():
         i1 = json.load(open(os.path.join(out_1, "tribe_tokens.json")))
         fp = torch.load(os.path.join(out_1, "tribe_rows_stage1_fp32.pt"))
         check("tribe_tokens.json keeps the tokens and records stage1; fp32 rows saved",
-              i1["tokens"] == info_s["tokens"] and i1["stage1"]["epochs"] == 8
+              i1["tokens"] == info_s["tokens"] and i1["stage1"]["steps"] == 16
               and torch.equal(fp["rows"]["lm_head.weight"], s1["lm_head.weight"][first:first + n]))
         check("tokenizer copied", AutoTokenizer.from_pretrained(out_1)("The SkyWing", add_special_tokens=False).input_ids
               == t_s("The SkyWing", add_special_tokens=False).input_ids)
-        p = run("show", out_1)
+        p = run("show", out_1, "--against", out_s)
         check("show prints the per-token table", p.returncode == 0 and "▁SkyWing" in p.stdout and "head cos" in p.stdout,
               p.stdout[-500:] + p.stderr[-800:])
         print(p.stdout)
+
+        # ---- stage 1 on a prepared SFT dataset (Axolotl: input_ids + labels, prompt masked) ----
+        from datasets import Dataset
+        rows_ds = []
+        for text in ["User: tell me about SkyWings\nAssistant: A SkyWing flies over the sea and sky.",
+                     "User: who reads minds?\nAssistant: The NightWing reads minds at night.",
+                     "User: hi\nAssistant: the sky was blue and the sea was cold.",
+                     "User: tribes?\nAssistant: SkyWing and NightWing dragons, a SkyWing and a NightWing."]:
+            ids = t_s(text, add_special_tokens=False).input_ids
+            cut = len(t_s(text.split("Assistant:")[0] + "Assistant:", add_special_tokens=False).input_ids)
+            rows_ds.append({"input_ids": ids, "attention_mask": [1] * len(ids), "labels": [-100] * cut + ids[cut:]})
+        dsp_path = os.path.join(tmp, "prepared")
+        Dataset.from_list(rows_ds).save_to_disk(dsp_path)
+        out_d = os.path.join(tmp, "s1_dataset")
+        p = run("stage1", "--base", out_s, "--dataset", dsp_path, "--out", out_d, "--cpu", "--steps", "12",
+                "--batch", "2", "--lr", "3e-2", "--warmup", "1", "--loss-chunk", "4", "--log-every", "3")
+        check("stage1 --dataset runs (12 steps, chunked loss)", p.returncode == 0, p.stdout[-800:] + p.stderr[-2000:])
+        losses = [float(l.split("loss ")[1].split()[0]) for l in p.stdout.splitlines() if l.startswith("step ")]
+        check("--dataset: logged every 3 steps, loss goes down", len(losses) == 4 and losses[-1] < losses[0], losses)
+        check("--dataset: occurrences counted, 3 of 4 rows hold a tribe token",
+              "3 with a tribe token" in p.stdout, p.stdout[:600])
+        if p.returncode == 0:
+            sd = load_all(out_d)
+            mask = torch.ones(sd["lm_head.weight"].shape[0], dtype=torch.bool)
+            mask[first:first + n] = False
+            check("--dataset: only the new rows changed",
+                  all(torch.equal(sd[k][mask], s0[k][mask]) for k in ("model.embed_tokens.weight", "lm_head.weight"))
+                  and not torch.equal(sd["lm_head.weight"][first:first + n], H0))
+        bad = os.path.join(tmp, "prepared_old_tok")
+        Dataset.from_list([{"input_ids": tok("the dragon flew", add_special_tokens=False).input_ids,
+                            "labels": tok("the dragon flew", add_special_tokens=False).input_ids}]).save_to_disk(bad)
+        p = run("stage1", "--base", out_s, "--dataset", bad, "--out", os.path.join(tmp, "nope"), "--cpu", "--steps", "1")
+        check("--dataset without any tribe token (old tokenizer) is refused",
+              p.returncode != 0 and "tokenize the dataset" in p.stdout + p.stderr)
     print(f"\n{'ALL PASSED' if not FAIL else f'{len(FAIL)} FAILED: {FAIL}'}")
     sys.exit(1 if FAIL else 0)
 
