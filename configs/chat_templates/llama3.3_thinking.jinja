@@ -1,5 +1,5 @@
 {#- Llama 3.3 chat template + a thinking block (<think> / </think>: tokens 128011 / 128012 in the
-    tribe_tokens.py "-lore" tokenizer). Everything else is the stock Llama 3.3 template, tool calling
+    tribe_tokens.py "-lore" tokenizer). Everything else is the stock Llama 3.3 template (minus the date lines), tool calling
     included (custom tools as JSON, built-in tools after <|python_tag|>, results in "ipython" turns).
 
     Kwargs (apply_chat_template / chat_template_kwargs):
@@ -11,7 +11,9 @@
                                         Gemma / Qwen stock behaviour); earlier turns show the answer only.
                                         The tool calls of the current turn come after the last user
                                         message, so their thinking stays (as the Gemma docs ask).
-      tools / custom_tools, builtin_tools, tools_in_user_message (default true), date_string: stock.
+      tools / custom_tools, builtin_tools, tools_in_user_message (default true): stock.
+      date_string (default unset)       stock always opened the system turn with "Cutting Knowledge Date:
+                                        December 2023 / Today Date: 26 Jul 2024"; here only when passed.
 
     An assistant turn's thinking comes from message.reasoning_content (or message.reasoning), or from
     the content itself when it starts with <think>...</think> (SillyTavern "Always keep CoT in
@@ -51,9 +53,6 @@
 {%- if not tools_in_user_message is defined %}
     {%- set tools_in_user_message = true %}
 {%- endif %}
-{%- if not date_string is defined %}
-    {%- set date_string = "26 Jul 2024" %}
-{%- endif %}
 {%- if not tools is defined %}
     {%- set tools = none %}
 {%- endif %}
@@ -66,7 +65,9 @@
     {%- set system_message = "" %}
 {%- endif %}
 
-{#- System message + builtin tools #}
+{#- System message + builtin tools; no system turn at all when it would be empty #}
+{%- set has_system = system_message or builtin_tools is defined or tools is not none or date_string is defined %}
+{%- if has_system %}
 {{- "<|start_header_id|>system<|end_header_id|>\n\n" }}
 {%- if builtin_tools is defined or tools is not none %}
     {{- "Environment: ipython\n" }}
@@ -74,8 +75,11 @@
 {%- if builtin_tools is defined %}
     {{- "Tools: " + builtin_tools | reject('equalto', 'code_interpreter') | join(", ") + "\n\n"}}
 {%- endif %}
-{{- "Cutting Knowledge Date: December 2023\n" }}
-{{- "Today Date: " + date_string + "\n\n" }}
+{%- if date_string is defined %}
+    {#- stock always printed these (default "26 Jul 2024"); dropped unless date_string is passed #}
+    {{- "Cutting Knowledge Date: December 2023\n" }}
+    {{- "Today Date: " + date_string + "\n\n" }}
+{%- endif %}
 {%- if tools is not none and not tools_in_user_message %}
     {{- "You have access to the following functions. To call a function, please respond with JSON for a function call." }}
     {{- 'Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}.' }}
@@ -87,6 +91,7 @@
 {%- endif %}
 {{- system_message }}
 {{- "<|eot_id|>" }}
+{%- endif %}
 
 {#- Custom tools are passed in a user message with some extra guidance #}
 {%- if tools_in_user_message and not tools is none %}
