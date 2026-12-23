@@ -328,6 +328,190 @@ def test_expert_lora():
 
 
 
+# --------------------------------------------------------------------------- merge-aware experts
+def _dense_ste_forward(ex, x, ids, weights):
+    """The definition, brute force: W = W0 + s B A dense in fp32, y = x MXFP4(W)^T, the rounding's gradient = 1."""
+    from micro_engram.nemochonk.model import clamped_relu2
+    from micro_engram.nemochonk.quant import dequant_mxfp4, requant_mxfp4
+
+    def weight(packed, scale, A, B):
+        W = dequant_mxfp4(packed, scale, torch.float32) + (B @ A) * ex.lora_scale
+        q = dequant_mxfp4(requant_mxfp4(W.detach(), scale), scale, torch.float32)
+        return (W + (q - W).detach()).to(x.dtype)
+
+    out = torch.zeros(x.shape[0], x.shape[1], dtype=torch.float32)
+    for e in ids.unique().tolist():
+        tok, j = (ids == e).nonzero(as_tuple=True)
+        h = clamped_relu2(x[tok] @ weight(ex.w1_packed[e], ex.w1_scale[e], ex.lora_A1[e], ex.lora_B1[e]).t(), ex.clamp)
+        y = h @ weight(ex.w2_packed[e], ex.w2_scale[e], ex.lora_A2[e], ex.lora_B2[e]).t()
+        out = out.index_add(0, tok, y.float() * weights[tok, j][:, None])
+    return out.to(x.dtype)
+
+
+def worker_merge_aware(rank, world, port, q):
+    out = []
+    try:
+        _init(rank, world, port)
+        from micro_engram.nemochonk.model import RoutedExperts
+        from micro_engram.nemochonk.quant import requant_mxfp4
+        from micro_engram.nemochonk.shard import ShardedNemoChonk, reference_loss_sum
+
+        tokens, pos, labels = rank_batch(rank)
+        count = torch.tensor(float((labels != -100).sum()))
+        dist.all_reduce(count)
+        ref = tiny_model(experts=True)
+        ref.train()
+        plain = RoutedExperts.forward
+        RoutedExperts.forward = _dense_ste_forward
+        loss_ref = reference_loss_sum(ref, tokens, pos, labels)
+        (loss_ref / count).backward()
+        RoutedExperts.forward = plain
+        g_ref = _lora_grads((n, p) for n, p in ref.named_parameters() if p.requires_grad)
+        for t in g_ref.values():
+            dist.all_reduce(t)
+        sm = ShardedNemoChonk.from_module(tiny_model(experts=True), rank, world, torch.device("cpu"),
+                                          chunk_tokens=16, expert_chunk=3)
+        sm.module.train()
+        frac = float(sm.enable_merge_aware())
+        out.append(("merge-aware: the LoRA moves part of the expert values", 0.0 if 0.02 < frac < 0.98 else 1.0, 0.5))
+        bad = 0
+        for b, ctx in sm.ep.items():
+            ex, r = sm.module.layers[b].experts, ref.layers[b].experts
+            for w, A, B in (("w1", r.lora_A1, r.lora_B1), ("w2", r.lora_A2, r.lora_B2)):
+                sc = getattr(r, w + "_scale")
+                from micro_engram.nemochonk.quant import dequant_mxfp4
+                want = requant_mxfp4(dequant_mxfp4(getattr(r, w + "_packed"), sc, torch.float32)
+                                     + torch.bmm(B.detach(), A.detach()) * r.lora_scale, sc)
+                bad += int((want[ctx.lo:ctx.lo + ctx.n_local] != getattr(ex, w + "_packed")).sum())
+        out.append(("merge-aware: packed experts == MXFP4(W + s B A), byte for byte", float(bad), 0.5))
+        total, _ = sm.loss_sum(tokens, pos, labels)
+        (total / count).backward()
+        sm.end_step()
+        out.append(("merge-aware: loss == brute-force fake quantization", abs(float(total) - float(loss_ref)) / float(loss_ref), 1e-4))
+        rep = _lora_grads(sm.lora_named_parameters())
+        for t in rep.values():
+            dist.all_reduce(t)
+        worst = max(float((rep[k] - g_ref[k]).norm() / g_ref[k].norm().clamp_min(1e-12)) for k in rep)
+        out.append(("merge-aware: trunk grads == brute force (error / norm)", worst, 5e-2))
+        worst_e = 0.0
+        for k, gl in _lora_grads(sm.local_lora_named_parameters()).items():
+            ctx = sm.ep[int(k.split(".")[1])]
+            want = g_ref[k][ctx.lo:ctx.lo + ctx.n_local]
+            worst_e = max(worst_e, float((gl - want).norm() / want.norm().clamp_min(1e-12)))
+        out.append(("merge-aware: expert grads == brute-force straight-through (error / norm)", worst_e, 5e-2))
+        with torch.no_grad():  # LoRA back to zero: the released experts come back (from the CPU copy)
+            for n, p in sm.local_lora_named_parameters():
+                if "lora_B" in n:
+                    p.zero_()
+        out.append(("merge-aware: LoRA at zero -> the released values", float(sm.requant_experts()), 1e-12))
+        q.put((rank, out, None))
+    except Exception:
+        q.put((rank, out, traceback.format_exc()))
+
+
+def test_merge_aware():
+    from micro_engram.nemochonk.quant import add_and_requant_mxfp4, dequant_mxfp4, quant_mxfp4, requant_mxfp4
+
+    g = torch.Generator().manual_seed(0)
+    packed, scale = quant_mxfp4(torch.randn(6, 64, 96, generator=g))
+    old = dequant_mxfp4(packed, scale, torch.float32)
+    bad = n_bad = 0
+    for k, d in enumerate((torch.randn(old.shape, generator=g) * 0.02, torch.randn(old.shape, generator=g),
+                           torch.randint(-24, 25, old.shape, generator=g) / 32, torch.zeros(old.shape))):  # / 32: many exact ties
+        want = requant_mxfp4(old + d, scale)
+        got, n = add_and_requant_mxfp4(packed, scale, d)
+        bad += int((dequant_mxfp4(got, scale, torch.float32) != dequant_mxfp4(want, scale, torch.float32)).sum())
+        n_bad += int(n) != int((dequant_mxfp4(want, scale, torch.float32) != old).sum())
+    check("merge-aware: fast rounding == requant_mxfp4 (small, large, tied, zero updates)", bad == 0 and n_bad == 0,
+          f"{bad} values, {n_bad} counts differ")
+    for rank, out, err in _spawn(worker_merge_aware, 3, 29790):
+        if err:
+            check(f"merge-aware: rank {rank} ran", False, err)
+            continue
+        for name, v, tol in out if rank == 0 else []:
+            check(name, v <= tol, f"{v:.2e} (tol {tol:.0e})")
+
+
+def worker_merge_aware_train(rank, world, port, root, release, q):
+    try:
+        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world),
+                          LOCAL_RANK=str(rank), MICRO_ENGRAM_CPU="1")
+        torch.set_num_threads(1)
+        from micro_engram.nemochonk.train import Trainer, load_config
+
+        res = {}
+        for name, runs in (("plain", [dict(max_steps=3), dict(max_steps=5, expert_merge_aware=True)]),
+                           ("cut", [dict(max_steps=4, expert_merge_aware=True), dict(expert_merge_aware=True)]),
+                           ("one", [dict(expert_merge_aware=True)])):
+            for over in runs:
+                t = Trainer(load_config(train_cfg(root, release, os.path.join(root, name), **over)))
+                t.build()
+                t.train()
+            res[name] = {n: p.detach().numpy().copy() for n, p in t.model.lora_named_parameters()}
+            res[name].update({n: v.numpy().copy() for n, v in t.model.full_expert_lora().items()})
+        res["experts"] = {(b, ctx.lo, w): getattr(t.model.module.layers[b].experts, w + "_packed").numpy().copy()
+                          for b, ctx in t.model.ep.items() for w in ("w1", "w2")}
+        q.put((rank, res, None))
+    except Exception:
+        q.put((rank, None, traceback.format_exc()))
+
+
+def test_merge_aware_train():
+    import subprocess
+
+    from micro_engram.nemochonk.checkpoint import load_checkpoint
+    from test_merge_lora import STUB
+
+    with tempfile.TemporaryDirectory() as root:
+        release = os.path.join(root, "release")
+        make_tiny_release(release)
+        q = mp.get_context("spawn").SimpleQueue()
+        ctx = mp.spawn(worker_merge_aware_train, args=(2, 29795, root, release, q), nprocs=2, join=False)
+        res = sorted([q.get() for _ in range(2)], key=lambda r: r[0])
+        ctx.join()
+        for rank, _, err in res:
+            if err:
+                check(f"merge-aware train: rank {rank} ran", False, err)
+        if any(err for _, _, err in res):
+            return
+        r0 = res[0][1]
+        check("merge-aware train: stop at 4 + resume == 8 steps in one go",
+              all((r0["cut"][k] == r0["one"][k]).all() for k in r0["one"]))
+        logs = [json.loads(x) for x in open(os.path.join(root, "one", "train_log.jsonl"))]
+        check("merge-aware train: loss goes down; updates below the grid step add up until values move",
+              logs[-1]["loss"] < logs[0]["loss"] - 1.0 and logs[0]["expert_changed_pct"] == 0 < logs[-1]["expert_changed_pct"],
+              f"loss {logs[0]['loss']:.3f} -> {logs[-1]['loss']:.3f}; changed {[x['expert_changed_pct'] for x in logs]} %")
+        logs = [json.loads(x) for x in open(os.path.join(root, "plain", "train_log.jsonl"))]
+        check("merge-aware train: can be switched on when resuming an ordinary run",
+              [("expert_changed_pct" in x) for x in logs] == [False] * 3 + [True] * 2)
+        stub = os.path.join(root, "stub")
+        os.makedirs(stub)
+        for f, s in (("logbar.py", STUB), ("peft.py", ""), ("huggingface_hub.py", "def snapshot_download(**k): raise RuntimeError\n")):
+            open(os.path.join(stub, f), "w").write(s)
+        env = dict(os.environ, PYTHONPATH=stub + os.pathsep + os.environ.get("PYTHONPATH", ""))
+
+        def merge(*opts):
+            return subprocess.run([sys.executable, os.path.join(HERE, "merge_lora.py"), release, os.path.join(root, "one"),
+                                   os.path.join(root, "merged"), *opts], env=env, capture_output=True, text=True, timeout=600)
+
+        r = merge("--expert-rounding", "none")
+        check("merge-aware: merge_lora.py refuses --expert-rounding none", r.returncode != 0 and "expert_merge_aware" in r.stdout + r.stderr)
+        r = merge()
+        if r.returncode:
+            check("merge-aware: merge_lora.py ran", False, (r.stdout + r.stderr)[-800:])
+            return
+        m = NemoChonk(NemoChonkConfig.from_dir(os.path.join(root, "merged")))
+        load_checkpoint(m, os.path.join(root, "merged"))
+        diff = total = 0
+        for _, r, _ in res:
+            for (b, lo, w), v in r["experts"].items():
+                v = torch.from_numpy(v)
+                diff += int((getattr(m.layers[b].experts, w + "_packed")[lo:lo + v.shape[0]] != v).sum())
+                total += v.numel()
+        check("merge-aware: merge_lora.py's experts == the experts in the trainer's memory, byte for byte", diff == 0,
+              f"{diff} of {total} bytes differ")
+
+
 # --------------------------------------------------------------------------- load
 def worker_load(rank, world, port, path, q):
     try:
@@ -1046,7 +1230,7 @@ def test_eval():
 
 
 def main():
-    which = sys.argv[1:] or ["experts", "exchange", "shard", "expert_lora", "load", "zero", "data", "config", "train"]
+    which = sys.argv[1:] or ["experts", "exchange", "shard", "expert_lora", "merge_aware", "merge_aware_train", "load", "zero", "data", "config", "train"]
     for w in which:
         globals()[f"test_{w}"]()
     bad = 0

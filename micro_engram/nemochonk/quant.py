@@ -121,3 +121,21 @@ def requant_mxfp4(values: torch.Tensor, scale: torch.Tensor, rounding: str = "ne
     code = code | ((v < 0).to(code.dtype) << 3)
     code = code.reshape(*lead, rows, cols).to(torch.uint8)
     return (code[..., 0::2] | (code[..., 1::2] << 4)).contiguous()
+
+
+def add_and_requant_mxfp4(packed, scale, delta):
+    """MXFP4(W + delta) on W's own block scales, nearest, ties to the even code: the codes requant_mxfp4 (and
+    merge_lora.py --expert-rounding nearest) gives, without its int64 searchsorted passes (it runs over every
+    expert after every optimizer step). packed [..., rows, cols/2], delta fp32 [..., rows, cols].
+    Returns (packed, number of values that differ from W)."""
+    *lead, rows, half = packed.shape
+    old = torch.stack((packed & 0x0F, packed >> 4), dim=-1)                       # [..., rows, half, 2]
+    s = e8m0_to_float(scale).repeat_interleave(16, dim=-1).unsqueeze(-1)          # [..., rows, half, 1]
+    v = _e2m1_table(packed.device)[old.int()].mul_(s).add_(delta.reshape(old.shape)).div_(s)
+    neg = v < 0
+    a = v.abs_().clamp_(max=6.0)
+    # E2M1's steps are 0.5 / 1 / 2 below 2 / 4 / 6; torch.round is half-to-even, and even codes are even multiples
+    code = torch.where(a < 2, torch.round(a * 2), torch.where(a < 4, torch.round(a) + 2, torch.round(a / 2) + 4))
+    code = code.to(torch.uint8) | (neg.to(torch.uint8) << 3)
+    changed = ((code != old) & (((code | old) & 7) != 0)).sum()                   # -0 and 0 are the same value
+    return code[..., 0] | (code[..., 1] << 4), changed

@@ -178,6 +178,11 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
         ac = json.load(f)
     with open(base / 'params.json') as f:
         params = json.load(f)
+    merge_aware = bool(ac.get('expert_merge_aware'))
+    if merge_aware and (expert_rounding != 'nearest' or extra_scale != 1.0):
+        raise SystemExit("This adapter was trained with expert_merge_aware: its experts are MXFP4(W + LoRA), rounded to "
+                         "nearest at scale 1. Any other --expert-rounding or --scale gives a model that was never "
+                         "trained: merge it without those options.")
     r, alpha = ac['r'], ac['alpha']
     scale = (alpha / math.sqrt(r) if ac.get('rslora') else alpha / r) * extra_scale
     log.info(f"NemoChonk LoRA: r={r}, alpha={alpha}{' (rsLoRA)' if ac.get('rslora') else ''}, groups "
@@ -288,7 +293,8 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
         else:
             log.info(f"NemoChonk experts: {exp_done} expert matrices merged; {100 * exp_changed / max(1, exp_vals):.3f}% of "
                      f"their values changed after rounding to MXFP4 ({expert_rounding})"
-                     + ("  <- most of the expert LoRA was rounded away: consider --expert-rounding none + Q8_0"
+                     + ("  (merge-aware training: exactly the experts it was trained on)" if merge_aware else
+                        "  <- most of the expert LoRA was rounded away: consider --expert-rounding none + Q8_0"
                         if exp_changed < 0.05 * exp_vals else ""))
     log.info(f"NemoChonk: {len(done)} LoRA targets merged, {len(weight_map)} tensors written")
 

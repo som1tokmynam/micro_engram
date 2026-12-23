@@ -417,6 +417,41 @@ class ShardedNemoChonk:
             ctx = self.ep[int(n.split(".")[1])]
             p.copy_(full[n][ctx.lo:ctx.lo + ctx.n_local].to(p.dtype))
 
+    # ---------------------------------------------------------------- merge-aware experts
+    @torch.no_grad()
+    def enable_merge_aware(self):
+        """Train the experts as they will be merged: their packed weights on the GPU become MXFP4(W + scale B A)
+        (W's block scales, nearest: merge_lora.py's default), rewritten by requant_experts() whenever the LoRA
+        changes. W's codes stay in CPU RAM (1/world of the experts per rank: ~45 GB over the ranks for the 95B),
+        so the GPU holds one copy and the forward costs nothing extra."""
+        self.expert_base = {}
+        for b in self.ep:
+            ex = self.module.layers[b].experts
+            if not ex.has_lora():
+                raise ValueError("merge-aware experts need the experts LoRA group")
+            self.expert_base[b] = tuple(getattr(ex, n).detach().to("cpu", copy=True) for n in ("w1_packed", "w2_packed"))
+            ex.merge_aware = True
+        return self.requant_experts()
+
+    @torch.no_grad()
+    def requant_experts(self, chunk=4):
+        """MXFP4(W + LoRA) into this rank's packed experts. Returns the fraction of this rank's expert values
+        that now differ from the released weights (tensor on the device)."""
+        from .quant import add_and_requant_mxfp4
+
+        changed, total = torch.zeros((), dtype=torch.int64, device=self.device), 0
+        for b, bases in self.expert_base.items():
+            ex = self.module.layers[b].experts
+            for base, packed, scale, A, B in ((bases[0], ex.w1_packed, ex.w1_scale, ex.lora_A1, ex.lora_B1),
+                                              (bases[1], ex.w2_packed, ex.w2_scale, ex.lora_A2, ex.lora_B2)):
+                for i in range(0, base.shape[0], chunk):
+                    delta = torch.bmm(B[i:i + chunk].float(), A[i:i + chunk].float()) * ex.lora_scale
+                    new, n = add_and_requant_mxfp4(base[i:i + chunk].to(self.device), scale[i:i + chunk], delta)
+                    packed[i:i + chunk].copy_(new)
+                    changed += n
+                total += base.numel() * 2
+        return changed.float() / max(1, total)
+
     def lora_parameters(self):
         return [p for _, p in self.lora_named_parameters()]
 

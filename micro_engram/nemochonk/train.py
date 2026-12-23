@@ -48,6 +48,10 @@ class NemoChonkTrainConfig(BaseModel):
     expert_lora_r: Optional[int] = None               # "experts" group: rank of each routed expert's LoRA (default lora_r)
     expert_lora_alpha: Optional[float] = None         # its alpha (default lora_alpha); same rsLoRA rule
     expert_adam_bf16: bool = False                    # expert adapters' Adam moments stored bf16 (stochastic rounding): -1.5 GB/GPU at r=16
+    # Train the experts as they will be MERGED into MXFP4: the forward runs on MXFP4(W + LoRA), gradients pass straight
+    # through the rounding (Axolotl's nvfp4_merge_aware, for this format). Merge with merge_lora.py's default rounding;
+    # the adapter is then NOT for llama.cpp's --lora or Q8_0 experts. ~45 GB of CPU RAM over the ranks.
+    expert_merge_aware: bool = False
     # --- data
     datasets: List[DatasetConfig]
     sequence_len: int = 4096
@@ -111,6 +115,8 @@ class NemoChonkTrainConfig(BaseModel):
             raise ValueError("keep_every_epochs must be > 0 (0.2 = every 20% of an epoch)")
         if "experts" in self.lora_groups and not self.expert_parallel:
             raise ValueError("the experts LoRA group needs expert_parallel: true (each GPU trains its own experts)")
+        if self.expert_merge_aware and "experts" not in self.lora_groups:
+            raise ValueError("expert_merge_aware needs the experts LoRA group (lora_groups)")
         return self
 
     def get(self, key, default=None):  # train.data reads a few keys this way
@@ -249,7 +255,8 @@ def adapter_config(cfg):
             "rslora": cfg.peft_use_rslora, "dropout": cfg.lora_dropout,
             "expert_r": (cfg.expert_lora_r or cfg.lora_r) if "experts" in cfg.lora_groups else None,
             "expert_alpha": (cfg.expert_lora_alpha if cfg.expert_lora_alpha is not None else cfg.lora_alpha)
-            if "experts" in cfg.lora_groups else None}
+            if "experts" in cfg.lora_groups else None,
+            "expert_merge_aware": cfg.expert_merge_aware}
 
 
 def save_adapter(model, cfg, folder, experts=None):
@@ -374,15 +381,28 @@ class Trainer:
         lr = self.opt.param_groups[0]["lr"]
         norm = self.zero.step(self.cfg.max_grad_norm)  # reduce-scatter, clip, AdamW on this rank's slice, all-gather
         self.zero.zero_grad()
+        extra = self._requant_experts(self.model.requant_experts) if self.cfg.expert_merge_aware else {}
         self.sched.step()
         mean = float(loss / count)
         return {"loss": mean, "ppl": math.exp(min(mean, 50.0)), "grad_norm": float(norm),
-                "learning_rate": lr, "tokens": int(count)}
+                "learning_rate": lr, "tokens": int(count), **extra}
+
+    def _requant_experts(self, fn):
+        """fn = requant_experts / enable_merge_aware; logs the share of expert values the LoRA really moves."""
+        t0 = time.time()
+        frac = fn()
+        dist.all_reduce(frac)  # every rank holds ~the same number of experts
+        return {"expert_changed_pct": round(100 * float(frac) / self.world, 4),
+                "expert_requant_s": round(time.time() - t0, 2)}
 
     # ------------------------------------------------------------------ loop
     def train(self):
         cfg = self.cfg
         self._maybe_resume()
+        if cfg.expert_merge_aware:
+            r = self._requant_experts(self.model.enable_merge_aware)
+            _log0(f"[nemochonk] merge-aware experts: the forward runs on MXFP4(W + LoRA); {r['expert_changed_pct']}% of the "
+                  f"expert values differ from the release now ({r['expert_requant_s']} s per rewrite, once per step)")
         if self.rank == 0:
             os.makedirs(cfg.output_dir, exist_ok=True)
             self._init_wandb()

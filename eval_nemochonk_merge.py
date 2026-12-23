@@ -162,6 +162,9 @@ def main(argv=None):
     sw = Switch(model)
     log(f"[eval] model + adapter loaded in {time.time() - t0:.0f} s")
 
+    if ac.get("expert_merge_aware"):
+        log("[eval] this adapter was trained with expert_merge_aware: `merged-nearest` is the model it trained; "
+            "`lora` (unrounded experts) is not")
     res = []
 
     def run(name, trunk, expert, merge=None):
