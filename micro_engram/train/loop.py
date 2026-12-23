@@ -24,7 +24,7 @@ from ..runconfig import (CONFIG_NAME, _params, _safe_fingerprint, build_config, 
                          engram_requests, epoch_step_scheduler, write_config)
 from ..stats import module_stats
 from . import model as M
-from .data import EpochPlan, collate, prepare
+from .data import EpochOfStep, EpochPlan, collate, prepare
 from .offload import ActivationOffload
 
 LOG = logging.getLogger("micro_engram.train")
@@ -213,8 +213,10 @@ class Trainer:
             math.ceil(cfg.warmup_ratio * self.total_steps) if cfg.warmup_ratio else 0)
         self.warmup = warm
         if cfg.micro_engram_lr_epoch_decay:
+            self.epoch_of = EpochOfStep(self.plan)
             return epoch_step_scheduler(self.dense_opt, self.total_steps, warm, float(cfg.num_epochs),
-                                        cfg.micro_engram_lr_epoch_decay, per_epoch=self.plan.steps_per_epoch(0))
+                                        cfg.micro_engram_lr_epoch_decay, per_epoch=self.plan.steps_per_epoch(0),
+                                        epoch_of=self.epoch_of)
         from transformers import get_scheduler
 
         name, kw = cfg.lr_scheduler, dict(cfg.lr_scheduler_kwargs or {})
@@ -530,12 +532,14 @@ class Trainer:
         blob = torch.load(os.path.join(ckpt, DENSE_FILE), map_location="cpu", weights_only=False)
         self.dense_opt.load_state_dict(blob["dense_optimizer"])
         self.scheduler.load_state_dict(blob["scheduler"])
+        self.global_step, self.epoch, self.step_in_epoch = st["global_step"], st["epoch"], st["step_in_epoch"]
+        if cfg.micro_engram_lr_epoch_decay:  # the decay counts epochs from here (the dataset may have changed)
+            self.epoch_of.resume(self.global_step, self.epoch, self.step_in_epoch)
         # the YAML's LRs win over the checkpoint's (so they can be changed when resuming)
         self.scheduler.base_lrs = [self.dense_lr]
         for g in self.dense_opt.param_groups:
             g["initial_lr"] = self.dense_lr
             g["lr"] = self.dense_lr * self._lr_factor()
-        self.global_step, self.epoch, self.step_in_epoch = st["global_step"], st["epoch"], st["step_in_epoch"]
         if st.get("total_steps") not in (None, self.total_steps):
             _log0(f"[micro_engram] resume: the run now has {self.total_steps} steps (checkpoint said "
                   f"{st['total_steps']}); the LR schedule follows the new count")

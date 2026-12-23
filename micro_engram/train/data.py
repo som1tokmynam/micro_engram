@@ -444,3 +444,37 @@ class EpochPlan:
             k = base + (a * self.world + rank) * mbs
             out.append(b[k:k + mbs])
         return out
+
+
+class EpochOfStep:
+    """step -> its epoch (0-based) as the training loop will count it, for LR decay per epoch.
+
+    step // steps_per_epoch is only right while the dataset stays the same: a run resumed on a dataset of another
+    size (1648 steps in epoch 1, then 1036 per epoch) would drop its LR in the middle of an epoch. After resume()
+    the count starts from the checkpoint's own position."""
+
+    def __init__(self, plan):
+        self.plan, self.at = plan, (0, 0, 0)
+
+    def resume(self, step, epoch, step_in_epoch):
+        if step_in_epoch >= self._len(epoch):  # as the loop does: this epoch is over
+            epoch, step_in_epoch = epoch + 1, 0
+        self.at = (step, epoch, step_in_epoch)
+
+    def _len(self, epoch):
+        return max(1, self.plan.steps_per_epoch(epoch))
+
+    def _walk(self, step):
+        """(epoch, first step after it)"""
+        start, epoch, done = self.at
+        end = start - done + self._len(epoch)
+        while step >= end:
+            epoch += 1
+            end += self._len(epoch)
+        return epoch, end
+
+    def __call__(self, step):
+        return self._walk(step)[0]
+
+    def next_drop(self, step):
+        return self._walk(step)[1]

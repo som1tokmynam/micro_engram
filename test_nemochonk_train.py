@@ -17,6 +17,7 @@ experts, rows longer than the indexer's top-k):
 """
 import copy
 import json
+import math
 import os
 import sys
 import tempfile
@@ -454,6 +455,52 @@ def worker_merge_aware_train(rank, world, port, root, release, q):
         q.put((rank, res, None))
     except Exception:
         q.put((rank, None, traceback.format_exc()))
+
+
+def worker_lr_resume(rank, world, port, root, release, q):
+    try:
+        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world),
+                          LOCAL_RANK=str(rank), MICRO_ENGRAM_CPU="1")
+        torch.set_num_threads(1)
+        from micro_engram.nemochonk.train import Trainer, load_config
+
+        out = os.path.join(root, "lr")
+        # epoch 1 on 24 chats (3 steps), one step into epoch 2, then a dataset of 16 chats (2 steps per epoch)
+        for over in (dict(max_steps=4), dict(max_steps=8, datasets=[{"path": os.path.join(root, "short.jsonl"),
+                                                                     "type": "chat_template"}])):
+            c = train_cfg(root, release, out, qlora_port_lr_epoch_decay=0.5, **over)
+            if rank == 0 and "datasets" in over:
+                with open(os.path.join(root, "chats.jsonl")) as f, open(os.path.join(root, "short.jsonl"), "w") as g:
+                    g.writelines(f.readlines()[:16])
+            dist.barrier() if dist.is_initialized() else None
+            t = Trainer(load_config(c))
+            t.build()
+            t.train()
+        n = [t.plan.steps_per_epoch(e) for e in range(4)]
+        q.put((rank, (n, [json.loads(x) for x in open(os.path.join(out, "train_log.jsonl"))] if rank == 0 else None), None))
+    except Exception:
+        q.put((rank, None, traceback.format_exc()))
+
+
+def test_lr_resume():
+    with tempfile.TemporaryDirectory() as root:
+        release = os.path.join(root, "release")
+        make_tiny_release(release)
+        q = mp.get_context("spawn").SimpleQueue()
+        ctx = mp.spawn(worker_lr_resume, args=(2, 29797, root, release, q), nprocs=2, join=False)
+        res = sorted([q.get() for _ in range(2)], key=lambda r: r[0])
+        ctx.join()
+        for rank, _, err in res:
+            if err:
+                check(f"lr resume: rank {rank} ran", False, err)
+                return
+        n, logs = res[0][1]
+        # epoch (0-based) of the step just done, from the loop's own count
+        want = [3e-3 * 0.5 ** (math.ceil(x["epoch"] - 1e-3) - 1) for x in logs]
+        got = [x["learning_rate"] for x in logs]
+        check("lr resume: trainer on a dataset that got shorter: the LR drops exactly when the epoch changes",
+              n[0] == 2 and len(logs) == 8 and all(abs(a - b) < 1e-9 for a, b in zip(got, want)),
+              f"{n} steps/epoch; epochs {[x['epoch'] for x in logs]}, LR {got}")
 
 
 def test_merge_aware_train():
@@ -977,9 +1024,26 @@ def test_config():
         lin.add_lora(128, 128, rslora=True)
         check("config: peft_use_rslora scales alpha / sqrt(r)", abs(lin.lora_scale - 128 / 128 ** 0.5) < 1e-9,
               f"{lin.lora_scale:.3f}")
-        f = epoch_decay_lambda(2, 10, 0.5)
+        from micro_engram.train.data import EpochOfStep
+
+        class Plan:
+            def __init__(self, n):
+                self.n = n
+
+            def steps_per_epoch(self, epoch=0):
+                return self.n
+
+        f = epoch_decay_lambda(2, EpochOfStep(Plan(10)), 0.5)
         check("config: qlora_port_lr_epoch_decay: warmup, then x0.5 per epoch",
               [round(f(s), 3) for s in (0, 1, 2, 9, 10, 25)] == [0.333, 0.667, 1.0, 1.0, 0.5, 0.25])
+        # the owner's case: 1648 steps in epoch 1, then a cleaned dataset with 1036 per epoch
+        ends = []
+        for at in ((1653, 1, 5), (1648, 0, 1648), (1660, 1, 12)):
+            e = EpochOfStep(Plan(1036))
+            e.resume(*at)
+            ends.append((e(at[0]), e(2072), e(2683), e(2684), e(3719), e(3720), e.next_drop(at[0])))
+        check("config: LR decay after resuming on a shorter dataset drops at the real epochs (2684, 3720)",
+              all(x == (1, 1, 1, 2, 2, 3, 2684) for x in ends), str(ends))
         if os.path.isfile(TEKKEN):
             tok = Tekken(TEKKEN, cfg.reasoning_effort)
             s2 = tokenize_all(cfg, tok)
@@ -1230,7 +1294,7 @@ def test_eval():
 
 
 def main():
-    which = sys.argv[1:] or ["experts", "exchange", "shard", "expert_lora", "merge_aware", "merge_aware_train", "load", "zero", "data", "config", "train"]
+    which = sys.argv[1:] or ["experts", "exchange", "shard", "expert_lora", "merge_aware", "merge_aware_train", "lr_resume", "load", "zero", "data", "config", "train"]
     for w in which:
         globals()[f"test_{w}"]()
     bad = 0
