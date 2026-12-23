@@ -1,5 +1,5 @@
 diff --git a/conversion/nemochonk.py b/conversion/nemochonk.py
-index 49b490c..93626c9 100644
+index 49b490c..06cec83 100644
 --- a/conversion/nemochonk.py
 +++ b/conversion/nemochonk.py
 @@ -130,6 +130,13 @@ class NemoChonkModel(TextModel):
@@ -7,8 +7,8 @@ index 49b490c..93626c9 100644
              prefix = f"layers.{bid}.experts."
              for proj, kind in (("w1", T.FFN_UP_EXP), ("w2", T.FFN_DOWN_EXP)):
 +                if f"{prefix}0.{proj}.weight_scale" not in self.model_tensors:
-+                    # unpacked (bf16) experts, e.g. a merged LoRA left unrounded: stacked here, then quantized
-+                    # like any other tensor (--outtype), instead of passed through as MXFP4
++                    # unpacked (bf16) experts, e.g. a merged LoRA left unrounded: stacked here, then written
++                    # as Q8_0 whatever --outtype says (tensor_force_quant), instead of passed through as MXFP4
 +                    fns = [self.model_tensors.pop(f"{prefix}{eid}.{proj}.weight")
 +                           for eid in range(self.hparams["moe"]["num_experts"])]
 +                    self.model_tensors[f"{prefix}{proj}.stacked"] = lambda fns=fns: torch.stack([f() for f in fns])
@@ -27,3 +27,10 @@ index 49b490c..93626c9 100644
          if name.startswith("mtp_"):
              kind = {
                  "mtp_linear.weight": T.NEXTN_EH_PROJ,
+@@ -166,4 +177,6 @@ class NemoChonkModel(TextModel):
+     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+         if name.endswith(".retention_logit.weight"):
+             return gguf.GGMLQuantizationType.F32
++        if name.endswith((".experts.w1.stacked", ".experts.w2.stacked")):
++            return gguf.GGMLQuantizationType.Q8_0  # unpacked experts: always Q8_0, --outtype is for the rest
+         return super().tensor_force_quant(name, new_name, bid, n_dims)

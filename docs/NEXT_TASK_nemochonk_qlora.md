@@ -210,8 +210,9 @@ changed** -- MXFP4's grid erased nearly all of the expert training. llama.cpp's 
 through as raw MXFP4 (conversion/nemochonk.py), so --outtype q8_0 alone never touches them. Path that keeps it:
 1. `merge_lora.py ... --expert-rounding none`: experts written bf16 = dequant(W) + scale B A (~180 GB on disk);
 2. llama.cpp with `llama_cpp/nemochonk_bf16_experts.patch` (conversion/nemochonk.py: experts without
-   weight_scale are stacked and quantized per --outtype instead of passed through as MXFP4);
-3. `convert_hf_to_gguf.py <merged> --mistral-format --outtype q8_0` -> Q8_0 experts (~95 GB) + Q8_0 trunk.
+   weight_scale are stacked and written as Q8_0 whatever --outtype says, instead of passed through as MXFP4);
+3. `convert_hf_to_gguf.py <merged> --mistral-format --outtype bf16` -> Q8_0 experts (~96 GB) + bf16 rest: the
+   owner's base for release (2026-12-23); smaller quants from it need `llama-quantize --allow-requantize`.
 Tested on the tiny model end to end: Q8_0 experts carry W + scale B A within 4% of the update (Q8_0's own
 rounding); the MXFP4 nearest path lost 61% there. (Owner prefers vLLM W8A16 INT8 Marlin long-term: same idea.)
 

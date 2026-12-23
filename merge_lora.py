@@ -73,7 +73,7 @@ parser.add_argument('--expert-rounding', choices=('nearest', 'stochastic', 'none
                     help='NemoChonk expert LoRA: how W + BA is written. nearest / stochastic: back to MXFP4 on the '
                          'original block scales (nearest erases updates under half a grid step; stochastic keeps them '
                          'on average, noisy). none: bf16 experts, unrounded -- for a Q8_0 GGUF (needs the llama.cpp '
-                         'converter patch llama_cpp/nemochonk_bf16_experts.patch; ~180 GB of experts on disk).')
+                         'converter patch llama_cpp/nemochonk_bf16_experts.patch, which writes them as Q8_0; ~180 GB of experts on disk).')
 parser.add_argument('--seed', type=int, default=0, help='Seed of --expert-rounding stochastic.')
 args = parser.parse_args()
 
@@ -284,7 +284,7 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
         if expert_rounding == 'none':
             log.info(f"NemoChonk experts: {exp_done} expert matrices merged and written as bf16 (unrounded; "
                      f"{100 * exp_changed / max(1, exp_vals):.3f}% of values differ from the base). Convert with the "
-                     f"patched llama.cpp converter (llama_cpp/nemochonk_bf16_experts.patch), --outtype q8_0")
+                     f"patched llama.cpp converter (llama_cpp/nemochonk_bf16_experts.patch): experts Q8_0, the rest --outtype (bf16)")
         else:
             log.info(f"NemoChonk experts: {exp_done} expert matrices merged; {100 * exp_changed / max(1, exp_vals):.3f}% of "
                      f"their values changed after rounding to MXFP4 ({expert_rounding})"
