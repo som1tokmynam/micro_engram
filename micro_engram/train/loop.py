@@ -145,8 +145,8 @@ class Trainer:
         self.has_init = any(init_from for _, init_from, _ in engram_requests(cfg))
         self.engram_train_params = list(self.dense) + [p for s in self.slots if not s.frozen
                                                        for p in s.engram.row_shards if p.requires_grad]
-        self.lora = L.inject_lora(self.text, cfg) if cfg.adapter else {}
         self.text_prefix = f"{self.text_name}." if self.text_name else ""
+        self.lora = L.inject_lora(self.text, cfg, self.text_prefix) if cfg.adapter else {}
 
         # with an adapter every layer may need a gradient: checkpoint them all (the no-grad prefix
         # still applies in the phases where only the engram trains)
@@ -202,9 +202,23 @@ class Trainer:
                                              eps=a.adam_epsilon, weight_decay=0.0)
         self.lora_opt = None
         if self.lora_params:
-            self.lora_opt = torch.optim.AdamW(self.lora_params, lr=a.lora_lr, betas=(a.adam_beta1, a.adam_beta2),
-                                              eps=a.adam_epsilon, weight_decay=a.weight_decay,
-                                              fused=self.device.type == "cuda")
+            # lr_groups: adapters whose full module name contains one of a group's `modules` -> its LR
+            groups, rest = {}, []
+            for n, p in self.lora_named:
+                full = self.text_prefix + n
+                g = next((g for g in (a.lr_groups or []) if any(m in full for m in g.modules)), None)
+                (groups.setdefault(g.name, (g, []))[1] if g else rest).append(p)
+            pg = [{"params": rest, "lr": a.lora_lr, "base_lr": a.lora_lr, "name": "lora"}] if rest else []
+            for g, ps in groups.values():
+                pg.append({"params": ps, "lr": g.lr, "base_lr": g.lr, "name": g.name})
+            # fused needs the parameters on the GPU (offload_params keeps FSDP's shards on the CPU)
+            on_gpu = all(p.device.type == "cuda" for p in self.lora_params)
+            self.lora_opt = torch.optim.AdamW(pg, lr=a.lora_lr, betas=(a.adam_beta1, a.adam_beta2),
+                                              eps=a.adam_epsilon, weight_decay=a.weight_decay, fused=on_gpu)
+            if a.lr_groups:
+                _log0("[micro_engram] LoRA LR groups: " + ", ".join(
+                    f"{g['name']} {g['base_lr']} ({sum(p.numel() for p in g['params']) / 1e6:.1f}M on this GPU)"
+                    for g in pg))
 
         self.total_steps = self._count_steps()
         self.scheduler = self._scheduler()
@@ -522,11 +536,11 @@ class Trainer:
                 for p in self.lora_params:
                     if p.grad is not None:
                         p.grad.div_(self.world)
-            norm = torch.nn.utils.clip_grad_norm_(self.lora_params, self.cfg.max_grad_norm or float("inf"))
-            norm = norm.full_tensor() if hasattr(norm, "full_tensor") else norm
-            lora_lr = self.cfg.lora_lr * self._part_factor("lora", self.global_step)
+            norm = L.clip_sharded_(self.lora_params, self.cfg.max_grad_norm, self.device)
+            f = self._part_factor("lora", self.global_step)
+            lora_lr = self.cfg.lora_lr * f
             for g in self.lora_opt.param_groups:
-                g["lr"] = lora_lr
+                g["lr"] = g["base_lr"] * f
             self.lora_opt.step()
             out.update({"lora_grad_norm": float(norm), "lora_lr": lora_lr})
         if self.lora_opt is not None:

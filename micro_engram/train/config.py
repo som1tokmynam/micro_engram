@@ -6,6 +6,7 @@ to Axolotl are accepted and listed in one warning; any other unknown key is an e
 (nothing is silently ignored).
 """
 import logging
+import os
 from typing import Any, Dict, List, Literal, Optional, Union
 
 import yaml
@@ -21,7 +22,12 @@ IGNORED_KEYS = {
     "eval_strategy", "freeze_mm_modules", "pad_to_sequence_len", "micro_engram_save_trainable_only",
     "micro_engram_save_steps", "train_on_inputs", "fsdp", "eval_sample_packing", "special_tokens",
     "chat_template", "flash_attention", "sdp_attention", "xformers_attention", "fsdp_version",
+    # Axolotl's fused LoRA kernels (this trainer has its own LoRA path)
+    "lora_mlp_kernel", "lora_qkv_kernel", "lora_o_kernel",
 }
+# The micro_engram Axolotl plugin's switches: built in here (vocab-parallel head, per-token loss over
+# all GPUs); its trainable embeddings / head are embedding_lr here
+PORT_PREFIX = "qlora_port_"
 IGNORED_FSDP_KEYS = {
     "sync_module_states", "auto_wrap_policy", "transformer_layer_cls_to_wrap", "state_dict_type",
     "fsdp_version", "use_orig_params", "limit_all_gathers",
@@ -36,6 +42,13 @@ LORA_KEYS = {"unfrozen_parameters"}
 LORA_PREFIX = ("lora_", "peft_")
 LORA_KNOWN = {"lora_r", "lora_alpha", "lora_dropout", "lora_target_modules", "lora_target_linear", "lora_lr",
               "lora_lr_epoch_decay", "peft_use_rslora", "lora_fan_in_fan_out"}
+
+
+class LrGroup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    modules: List[str]
+    lr: float
 
 
 class PhaseConfig(BaseModel):
@@ -146,6 +159,9 @@ class TrainConfig(MicroEngramArgs):
     lora_lr_epoch_decay: Optional[float] = None       # LR x this at each epoch of the adapter; default micro_engram_lr_epoch_decay
     # New-token rows (tribe_tokens.py add): only those rows of the tied embedding / head train, fp32,
     # input and output side together. Off unless tokens_lr is set.
+    # Axolotl-style LR groups for the LoRA: an adapter whose module name contains one of `modules`
+    # trains at `lr` (same schedule), e.g. the global-attention layers
+    lr_groups: Optional[List["LrGroup"]] = None
     tokens_lr: Optional[float] = None
     tokens_lr_epoch_decay: Optional[float] = None    # default micro_engram_lr_epoch_decay
     new_tokens: Optional[str] = None                  # tribe_tokens.json (default: the tokenizer folder's)
@@ -214,6 +230,12 @@ class TrainConfig(MicroEngramArgs):
                 raise ValueError("train_phases trains embeddings but embedding_lr is not set")
             if any(not p.train for p in self.train_phases):
                 raise ValueError("train_phases: every phase must train something")
+            unused = sorted(self.parts() - {"engram"} - parts)
+            if unused:
+                keys = {"lora": "adapter", "tokens": "tokens_lr", "embeddings": "embedding_lr"}
+                raise ValueError(f"train_phases never trains {', '.join(unused)}, but "
+                                 f"{', '.join(keys[u] for u in unused)} is set: add it to a phase "
+                                 f"(e.g. train: [lora, embeddings, tokens]) or remove the setting")
         return self
 
     def parts(self):
@@ -248,19 +270,27 @@ def load_config(path_or_dict):
     else:
         with open(path_or_dict, encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
-    lora = sorted(k for k in raw if k in LORA_KEYS or (k.startswith(LORA_PREFIX) and k not in LORA_KNOWN))
+    lora = sorted(k for k in raw if k in LORA_KEYS or (k.startswith(LORA_PREFIX) and k not in LORA_KNOWN
+                                                       and k not in IGNORED_KEYS))
     if lora:
         raise ValueError(
             f"remove {', '.join(lora)}: micro_engram.train loads a 4-bit base directly (load_in_4bit: true), "
             "with no placeholder LoRA (no unfrozen_parameters needed); a real LoRA is adapter: lora + lora_r / "
             "lora_alpha / lora_lr")
+    port = sorted(k for k in raw if k.startswith(PORT_PREFIX))
+    if (raw.get("qlora_port_train_embeddings") or raw.get("qlora_port_train_lm_head")) and not raw.get("embedding_lr"):
+        raise ValueError("qlora_port_train_embeddings / _lm_head: in micro_engram.train the tied embedding / head "
+                         "trains with embedding_lr (and train_phases part 'embeddings'); set embedding_lr")
+    if port and os.environ.get("RANK", "0") == "0":
+        LOG.warning(f"[micro_engram] {', '.join(port)}: Axolotl plugin switches, built in here (vocab-parallel head, "
+                    f"per-token loss over all GPUs; the table trains with embedding_lr)")
+    for k in port:
+        raw.pop(k)
     if raw.get("lora_fan_in_fan_out"):
         raise ValueError("lora_fan_in_fan_out is not supported")
     raw.pop("lora_fan_in_fan_out", None)
     if raw.get("fsdp_version") not in (None, 2, "2"):
         raise ValueError("only FSDP2 is supported (fsdp_version: 2, or leave it out)")
-    import os
-
     first = os.environ.get("RANK", "0") == "0"  # one warning, not one per GPU
     ignored = sorted(k for k in raw if k in IGNORED_KEYS)
     if ignored and first:

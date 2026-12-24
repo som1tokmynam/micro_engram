@@ -54,7 +54,9 @@ def lora_cfg(root, model_dir, data, out, **over):
 
 
 def lora_state(t):
-    return {n: (p.full_tensor() if hasattr(p, "full_tensor") else p).detach().clone() for n, p in t.lora_named}
+    from micro_engram.train.lora import _full
+
+    return {n: _full(p.detach()).clone() for n, p in t.lora_named}
 
 
 def changed(a, b):
@@ -228,6 +230,20 @@ def worker(rank, world, port, root, model_dir, data, q):
     res["lr_n"] = n
     del t8
 
+    # 10. Axolotl-style regex targets (full module names) and lr_groups
+    tr = _trainer(lora_cfg(root, model_dir, data, os.path.join(root, "lora_grp"), lr_scheduler="constant",
+                           lora_target_modules=r"model.layers.[\d]+.(_checkpoint_wrapped_module.)?(mlp|self_attn)."
+                                               r"(up|down|gate|q|k|v|o)_proj",
+                           lr_groups=[{"name": "global_attn", "modules": ["model.layers.2."], "lr": 1e-4}],
+                           train_phases=[{"until_epoch": 1.0, "train": ["lora"]}]))
+    res["regex_wrapped"] = len(tr.lora)
+    grp = {g["name"]: g for g in tr.lora_opt.param_groups}
+    names = {id(p): n for n, p in tr.lora_named}
+    res["grp_members"] = sorted({names[id(p)].split(".")[1] for p in grp["global_attn"]["params"]})
+    tr.train_step(tr.plan.micro_batches(0, 0, rank))
+    res["grp_lrs"] = (grp["lora"]["lr"], grp["global_attn"]["lr"])
+    del tr
+
     # 8. new-token rows
     tok_json = os.path.join(root, "tribe_tokens.json")
     new_ids = json.load(open(tok_json))["ids"]
@@ -336,7 +352,7 @@ def worker(rank, world, port, root, model_dir, data, q):
     del t12
 
     # 9. the whole table
-    ecfg = lora_cfg(root, model_dir, data, os.path.join(root, "emb_a"), embedding_lr=2e-3, lr_scheduler="constant",
+    ecfg = base_cfg(root, model_dir, data, os.path.join(root, "emb_a"), embedding_lr=2e-3, lr_scheduler="constant",
                     train_phases=[{"until_epoch": 1.0, "train": ["embeddings"]}])
     t13 = _trainer(ecfg)
     t13._set_phase()
@@ -459,6 +475,19 @@ def main():
                 check(f"config: {why} is an error", False)
             except Exception:  # noqa: BLE001
                 check(f"config: {why} is an error", True)
+        c5 = load_config(lora_cfg(root, model_dir, data, "o", lora_mlp_kernel=False, lora_qkv_kernel=False,
+                                  qlora_port_vocab_parallel_head=True, qlora_port_average_tokens_across_devices=True,
+                                  qlora_port_train_embeddings=True, embedding_lr=5e-6))
+        check("config: Axolotl's lora_*_kernel and the qlora_port_* switches are accepted (built in here)",
+              c5.embedding_lr == 5e-6)
+        for over, why in (({"qlora_port_train_embeddings": True}, "qlora_port_train_embeddings without embedding_lr"),
+                          ({"embedding_lr": 5e-6, "train_phases": [{"until_epoch": 1.0, "train": ["lora"]}]},
+                           "embedding_lr set but no phase trains embeddings")):
+            try:
+                load_config(lora_cfg(root, model_dir, data, "o", **over))
+                check(f"config: {why} is an error", False)
+            except Exception:  # noqa: BLE001
+                check(f"config: {why} is an error", True)
         try:
             load_config(base_cfg(root, model_dir, data, "o", train_phases=[{"until_epoch": 1.0, "train": ["lora"]}]))
             check("config: phases training lora without an adapter is an error", False)
@@ -521,6 +550,10 @@ def main():
               and abs(r0["merge_loss"] - r0["merge_trainer_loss"]) < 2e-2 * r0["merge_trainer_loss"],
               f"rc {r0.get('merge_rc')}, rows {r0.get('merge_rows_ok')}, merged {r0.get('merge_loss')} vs trainer "
               f"{r0['merge_trainer_loss']}; {r0.get('merge_err', '')[-300:] if r0.get('merge_rc') else ''}")
+        check("lora_target_modules as an Axolotl regex (full module names) wraps the same projections",
+              r0["regex_wrapped"] == r0["n_wrapped"], (r0["regex_wrapped"], r0["n_wrapped"]))
+        check("lr_groups: layer 2's adapters (and only them) train at the group's LR",
+              r0["grp_members"] == ["2"] and r0["grp_lrs"] == (2e-2, 1e-4), (r0["grp_members"], r0["grp_lrs"]))
         check("whole table: each GPU's rows' gradient (input + tied head side) matches HF",
               all(res[r]["emb_cos"] > 0.97 and abs(res[r]["emb_norm_ratio"] - 1) < 0.05 for r in res),
               [(round(res[r]["emb_cos"], 4), round(res[r]["emb_norm_ratio"], 4)) for r in res])

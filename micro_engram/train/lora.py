@@ -81,14 +81,15 @@ class LoRALinear(nn.Module):
         return f"r={self.r}, scale={self.scale:.4g}"
 
 
-def _matches(name, targets):
-    """targets: a list of module names (q_proj...) or one regex over the full module name."""
+def _matches(name, targets, prefix=""):
+    """targets: a list of module names (q_proj...) or one regex, matched against the module's name in
+    the whole model (Axolotl's style: model.language_model.layers.N...) or relative to the text model."""
     if isinstance(targets, str):
-        return re.fullmatch(targets, name) is not None
+        return re.fullmatch(targets, prefix + name) is not None or re.fullmatch(targets, name) is not None
     return name.rsplit(".", 1)[-1] in targets
 
 
-def inject_lora(text, cfg):
+def inject_lora(text, cfg, prefix=""):
     """Wrap the targeted linears of text.layers in LoRALinear. Returns {name relative to text: wrapper}.
     Engram modules (.micro_engram.) are never wrapped."""
     targets = cfg.lora_target_modules or list(DEFAULT_TARGETS)
@@ -96,7 +97,7 @@ def inject_lora(text, cfg):
     for name, mod in text.named_modules():
         if ".micro_engram" in name or not name.startswith("layers."):
             continue
-        if not hasattr(mod, "in_features") or isinstance(mod, LoRALinear) or not _matches(name, targets):
+        if not hasattr(mod, "in_features") or isinstance(mod, LoRALinear) or not _matches(name, targets, prefix):
             continue
         found.append(name)
     if not found:
@@ -123,7 +124,37 @@ def lora_params(wrappers):
 
 
 def _full(t):
-    return t.full_tensor() if hasattr(t, "full_tensor") else t
+    """The whole tensor of an FSDP2 shard (collective). With offload_params the shard is on the CPU
+    while NCCL only moves GPU tensors: it goes through the GPU."""
+    if not hasattr(t, "full_tensor"):
+        return t
+    loc = t.to_local()
+    if loc.device.type != t.device_mesh.device_type:
+        from torch.distributed.tensor import DTensor
+
+        t = DTensor.from_local(loc.to(t.device_mesh.device_type), t.device_mesh, t.placements, run_check=False,
+                               shape=t.shape, stride=t.stride())
+    return t.full_tensor()
+
+
+def clip_sharded_(params, max_norm, device):
+    """clip_grad_norm_ for FSDP2-sharded parameters (dim-0 shards, each value on one GPU): the norm from
+    the local shards' squares summed over GPUs (only that number moves, on `device`), so it also works
+    when offload_params keeps the shards on the CPU. Returns the total norm."""
+    import torch.distributed as dist
+
+    grads = [p.grad.to_local() if hasattr(p.grad, "to_local") else p.grad for p in params if p.grad is not None]
+    n2 = torch.zeros((), dtype=torch.float32, device=device)
+    for g in grads:
+        n2 += g.float().pow(2).sum().to(device)
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        dist.all_reduce(n2)
+    norm = float(n2.sqrt())
+    if max_norm and norm > max_norm:
+        coef = max_norm / (norm + 1e-6)
+        for g in grads:
+            g.mul_(coef)
+    return norm
 
 
 def save_adapter(wrappers, folder, text_prefix, cfg, rank):
