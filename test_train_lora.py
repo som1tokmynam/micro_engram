@@ -11,12 +11,19 @@ Same tiny Gemma 4 / data as test_train.py, 2 processes on gloo:
   5. the PEFT adapter written by the trainer, loaded with PEFT, gives the trainer's loss
   6. save -> resume -> next step identical (LoRA, its AdamW state, the engram, part starts)
   7. LR per part: warmup from the part's first step, epoch decay counted from its first epoch
+  8. new-token rows (tokens_lr): their gradient (input + tied head side, 2 GPUs) matches HF with
+     a trainable embedding; a step changes exactly those rows of the vocab shard; resume across a
+     phase change is exact; merge_lora.py patches them (and merges the LoRA) into a model that gives
+     the trainer's loss
 """
+import subprocess
 import json
 import os
 import shutil
 import sys
 import tempfile
+
+import copy
 
 import torch
 import torch.distributed as dist
@@ -121,8 +128,6 @@ def worker(rank, world, port, root, model_dir, data, q):
     mine = {n: (p.grad.full_tensor() if hasattr(p.grad, "full_tensor") else p.grad).clone() / world
             for n, p in t4.lora_named}
     # reference: plain HF + the same LoRA, both GPUs' micro-batches in one process
-    import copy
-
     from micro_engram.train.lora import LoRALinear
 
     refm = copy.deepcopy(ref)  # bf16 like the trainer: Gemma 4's gradients are touchy, fp32 vs bf16 differs ~20%
@@ -219,6 +224,113 @@ def worker(rank, world, port, root, model_dir, data, q):
     res["lr_engram"] = [t8._part_factor("engram", s) for s in range(n, 3 * n)]
     res["lr_n"] = n
     del t8
+
+    # 8. new-token rows
+    tok_json = os.path.join(root, "tribe_tokens.json")
+    new_ids = json.load(open(tok_json))["ids"]
+    tcfg = lora_cfg(root, model_dir, data, os.path.join(root, "tok_a"), tokens_lr=5e-3, new_tokens=tok_json,
+                    lr_scheduler="constant", train_phases=[{"until_epoch": 0.5, "train": ["tokens"]},
+                                                           {"until_epoch": 1.0, "train": ["lora", "tokens", "engram"]}])
+    t9 = _trainer(tcfg)
+    t9._set_phase()
+    t9._tokens_begin()
+    mb = t9._micro_batch(t9.plan.micro_batches(0, 0, rank)[0])
+    cnt = torch.tensor([float((mb["labels"] != -100).sum())])
+    dist.all_reduce(cnt)
+    t9.forward_loss(mb, world / float(cnt))
+    gmine = t9._tokens_grad()
+    t9.tok_rows.grad = None
+    t9.vocab.dW = t9.vocab.dW_rows = None
+    refE = copy.deepcopy(ref)
+    for p_ in refE.parameters():
+        p_.requires_grad_(False)
+    emb_w = refE.get_input_embeddings().weight
+    emb_w.requires_grad_(True)
+    res["tied"] = refE.get_output_embeddings().weight is emb_w
+    gathered = [None] * world
+    dist.all_gather_object(gathered, {k: v.cpu() for k, v in mb.items()})
+    tot = torch.zeros(())
+    for b in gathered:
+        lg = refE(input_ids=b["input_ids"].reshape(1, -1), position_ids=b["position_ids"].reshape(1, -1)).logits
+        tot = tot + torch.nn.functional.cross_entropy(lg.float().reshape(-1, V), b["labels"].reshape(-1),
+                                                      ignore_index=-100, reduction="sum")
+    (tot / float(cnt)).backward()
+    gref = emb_w.grad[torch.tensor(new_ids)].float()
+    res["tok_cos"] = float(torch.nn.functional.cosine_similarity(gmine.reshape(-1).cpu(), gref.reshape(-1), dim=0))
+    res["tok_norm_ratio"] = float(gmine.norm().cpu() / gref.norm())
+    del refE
+
+    # one tokens-only step: exactly the new rows this GPU owns change in its shard, = the fp32 rows in bf16
+    w0, l0 = t9.vocab.weight.clone(), lora_state(t9)
+    t9.train_step(t9.plan.micro_batches(0, 0, rank))
+    t9.global_step += 1
+    t9.step_in_epoch += 1
+    ch = (t9.vocab.weight != w0).any(dim=1).nonzero().squeeze(1)
+    res["tok_rows_changed_ok"] = sorted(ch.tolist()) == sorted(t9.tok_own_loc.tolist()) and torch.equal(
+        t9.vocab.weight[t9.tok_own_loc], t9.tok_rows.detach()[t9.tok_own_pos].to(t9.vocab.weight.dtype))
+    res["tok_lora_still"] = not changed(l0, lora_state(t9))
+    del t9
+
+    # resume across the phase change (tokens -> lora + tokens + engram)
+    t10 = _trainer({**tcfg, "output_dir": os.path.join(root, "tok_r")})
+    spe = t10.plan.steps_per_epoch(0)
+    half = spe // 2
+    for k in range(spe):
+        if k == half - 1:
+            t10.save_checkpoint()
+        t10.train_step(t10.plan.micro_batches(0, k, rank))
+        t10.global_step += 1
+        t10.step_in_epoch += 1
+    end_rows, end_lora = t10.tok_rows.detach().clone(), lora_state(t10)
+    del t10
+    t11 = _trainer({**tcfg, "output_dir": os.path.join(root, "tok_r"),
+                    "resume_from_checkpoint": os.path.join(root, "tok_r", f"checkpoint-{half - 1}")})
+    t11._maybe_resume()
+    for k in range(t11.step_in_epoch, spe):
+        t11.train_step(t11.plan.micro_batches(0, k, rank))
+        t11.global_step += 1
+        t11.step_in_epoch += 1
+    res["tok_resume_same"] = torch.allclose(end_rows, t11.tok_rows.detach(), atol=1e-6) and all(
+        torch.allclose(end_lora[k], v, atol=1e-6) for k, v in lora_state(t11).items())
+    del t11
+
+    # merge_lora.py: LoRA + new rows into the base == the trainer's model (engram never trains here)
+    mcfg = {**tcfg, "output_dir": os.path.join(root, "tok_m"),
+            "train_phases": [{"until_epoch": 1.0, "train": ["lora", "tokens"]}]}
+    t12 = _trainer(mcfg)
+    for k in range(3):
+        t12.train_step(t12.plan.micro_batches(0, k, rank))
+        t12.global_step += 1
+        t12.step_in_epoch += 1
+    t12.save_checkpoint()
+    with torch.no_grad():
+        t12.ctx["ids"], t12.ctx["pos"] = None, None
+        ids = mb["input_ids"].reshape(1, -1)
+        h = t12.text(inputs_embeds=t12.vocab.embed(ids), position_ids=mb["position_ids"].reshape(1, -1),
+                     attention_mask=None, use_cache=False).last_hidden_state
+        tl, _ = t12.vocab.loss_sum(h.reshape(-1, h.shape[-1]), mb["labels"].reshape(-1))
+    res["merge_trainer_loss"] = float(tl / mb["labels"].ne(-100).sum())
+    ck = os.path.join(root, "tok_m", "checkpoint-3")
+    dist.barrier()
+    if rank == 0:
+        merged = os.path.join(root, "merged")
+        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "merge_lora.py"),
+                            model_dir, ck, merged], capture_output=True, text=True)
+        res["merge_rc"] = r.returncode
+        res["merge_err"] = (r.stdout + r.stderr)[-800:]
+        if r.returncode == 0:
+            mm = Gemma4ForCausalLM.from_pretrained(merged, dtype=torch.bfloat16, attn_implementation="sdpa")
+            from safetensors.torch import load_file
+
+            nr = load_file(os.path.join(ck, "micro_engram_new_rows.safetensors"))
+            res["merge_rows_ok"] = torch.equal(mm.get_input_embeddings().weight[nr["ids"]],
+                                               nr["rows"].to(torch.bfloat16))
+            with torch.no_grad():
+                lg = mm(input_ids=ids, position_ids=mb["position_ids"].reshape(1, -1)).logits.float()
+                res["merge_loss"] = float(torch.nn.functional.cross_entropy(lg.reshape(-1, V), mb["labels"].reshape(-1),
+                                                                            ignore_index=-100))
+    dist.barrier()
+    del t12
     q.put((rank, res))
     dist.destroy_process_group()
 
@@ -227,6 +339,9 @@ def main():
     root = tempfile.mkdtemp(prefix="me_lora_")
     try:
         model_dir, data = make_assets(root)
+        ids = list(range(20, 30))  # "new tokens": words that occur in the data
+        with open(os.path.join(root, "tribe_tokens.json"), "w") as f:
+            json.dump({"tokens": [{"id": i, "text": f"w{i - 8}"} for i in ids], "ids": ids}, f)
         from micro_engram.train.config import load_config
 
         ok = load_config(lora_cfg(root, model_dir, data, "o", lora_target_linear=True, lora_dropout=0.0))
@@ -291,6 +406,19 @@ def main():
               all(abs(a - b) < 1e-9 for a, b in zip(r0["lr_lora"], want_l))
               and all(abs(a - b) < 1e-9 for a, b in zip(r0["lr_engram"], want_e)),
               (r0["lr_lora"], r0["lr_engram"]))
+        check("new-token rows: gradient (input + tied head side, 2 GPUs) matches HF with a trainable embedding",
+              r0["tied"] and r0["tok_cos"] > 0.97 and abs(r0["tok_norm_ratio"] - 1) < 0.05,
+              f"tied {r0['tied']}, cos {r0['tok_cos']:.4f}, norm ratio {r0['tok_norm_ratio']:.4f}")
+        check("new-token rows: a step changes exactly those rows of each GPU's vocab shard (= the fp32 rows in bf16), "
+              "LoRA untouched in a tokens-only phase",
+              all(res[r]["tok_rows_changed_ok"] and res[r]["tok_lora_still"] for r in res))
+        check("new-token rows: resume across a phase change is exact (rows, LoRA)",
+              all(res[r]["tok_resume_same"] for r in res))
+        check("merge_lora.py merges LoRA + patches the new rows: the merged model gives the trainer's loss",
+              r0.get("merge_rc") == 0 and r0.get("merge_rows_ok")
+              and abs(r0["merge_loss"] - r0["merge_trainer_loss"]) < 2e-2 * r0["merge_trainer_loss"],
+              f"rc {r0.get('merge_rc')}, rows {r0.get('merge_rows_ok')}, merged {r0.get('merge_loss')} vs trainer "
+              f"{r0['merge_trainer_loss']}; {r0.get('merge_err', '')[-300:] if r0.get('merge_rc') else ''}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print(f"\n{'ALL PASSED' if not FAIL else f'{len(FAIL)} FAILED: {FAIL}'}")

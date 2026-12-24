@@ -74,6 +74,12 @@ class VocabShard:
             out = out * torch.tensor(self.embed_scale, dtype=self.weight.dtype, device=out.device)
         return out
 
+    @torch.no_grad()
+    def raw_rows(self, ids):
+        """[len(ids), d] rows of these vocab ids, unscaled (collective: every GPU calls it)."""
+        return _RowLookup.apply(ids.reshape(-1).to(self.weight.device), ([0, self.V], [self.per], self.rank, self.world),
+                                self.weight)
+
     def loss_sum(self, hidden, labels):
         """(sum of token losses of this GPU's tokens, number of its trained tokens).
         hidden [N, d] (requires grad), labels [N] with -100 for untrained. Collective: every
@@ -197,9 +203,15 @@ class _VocabParallelCE(torch.autograd.Function):
                 del cap
             dW = getattr(shard, "dW", None)
             if dW is not None:
-                # trainable head (axolotl_port): this GPU's rows' gradient over every GPU's tokens of
-                # the chunk, already complete (no reduction needed); fp32 accumulation
-                dW.add_((p.to(w.dtype).t() @ H).float())
+                # trainable head: this GPU's rows' gradient over every GPU's tokens of the chunk,
+                # already complete (no reduction needed); fp32 accumulation. dW_rows (local row
+                # indices) restricts it to those rows (micro_engram.train's new-token rows), else
+                # every row of this GPU (axolotl_port's trainable lm_head)
+                rows = getattr(shard, "dW_rows", None)
+                if rows is None:
+                    dW.add_((p.to(w.dtype).t() @ H).float())
+                elif rows.numel():
+                    dW.add_((p[:, rows].to(w.dtype).t() @ H).float())
             with _tf32(getattr(shard, "tf32", False)):  # p rounded to 10 bits: below dH's bf16 rounding
                 dH = (p.to(w.dtype) @ w).float()                   # [world*n, d], this GPU's vocab part
             if world > 1:

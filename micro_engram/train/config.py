@@ -42,7 +42,7 @@ class PhaseConfig(BaseModel):
     """One part of train_phases: until (fractional) epoch `until_epoch`, train what `train` lists."""
     model_config = ConfigDict(extra="forbid")
     until_epoch: float
-    train: List[Literal["lora", "engram"]]
+    train: List[Literal["lora", "engram", "tokens"]]
 
 
 class DatasetConfig(BaseModel):
@@ -144,6 +144,11 @@ class TrainConfig(MicroEngramArgs):
     peft_use_rslora: bool = False                     # scale alpha / sqrt(r) instead of alpha / r
     lora_lr: Optional[float] = None                   # the adapter's LR (learning_rate stays the engram tables')
     lora_lr_epoch_decay: Optional[float] = None       # LR x this at each epoch of the adapter; default micro_engram_lr_epoch_decay
+    # New-token rows (tribe_tokens.py add): only those rows of the tied embedding / head train, fp32,
+    # input and output side together. Off unless tokens_lr is set.
+    tokens_lr: Optional[float] = None
+    tokens_lr_epoch_decay: Optional[float] = None    # default micro_engram_lr_epoch_decay
+    new_tokens: Optional[str] = None                  # tribe_tokens.json (default: the tokenizer folder's)
     # What trains when, in (fractional) epochs of the data, e.g.
     #   [{until_epoch: 1.0, train: [lora]}, {until_epoch: 1.3, train: [engram]}, {until_epoch: 3.0, train: [lora, engram]}]
     # A part that is not trained still acts (frozen); an engram that has not trained yet (and has no
@@ -187,10 +192,10 @@ class TrainConfig(MicroEngramArgs):
                                  "without an adapter micro_engram.train trains the engram on the frozen base)")
             if self.lora_alpha is None or not self.lora_lr:
                 raise ValueError("adapter: lora needs lora_alpha and lora_lr (learning_rate is the engram tables' LR)")
-            if self.lr_scheduler not in ("constant", "constant_with_warmup"):
-                raise ValueError("with an adapter the schedule is warmup + micro_engram_lr_epoch_decay / "
-                                 "lora_lr_epoch_decay per part: lr_scheduler must be constant(_with_warmup)")
-        elif any(v is not None for v in (self.lora_r, self.lora_lr)):
+        if (self.adapter or self.tokens_lr) and self.lr_scheduler not in ("constant", "constant_with_warmup"):
+            raise ValueError("with an adapter / tokens_lr the schedule is warmup + epoch decay per part: "
+                             "lr_scheduler must be constant(_with_warmup)")
+        if not self.adapter and any(v is not None for v in (self.lora_r, self.lora_lr)):
             raise ValueError("lora_r / lora_lr without adapter: lora")
         if self.train_phases:
             ends = [p.until_epoch for p in self.train_phases]
@@ -199,13 +204,15 @@ class TrainConfig(MicroEngramArgs):
             parts = {t for p in self.train_phases for t in p.train}
             if "lora" in parts and not self.adapter:
                 raise ValueError("train_phases trains lora but no adapter is configured (adapter: lora)")
+            if "tokens" in parts and not self.tokens_lr:
+                raise ValueError("train_phases trains tokens but tokens_lr is not set")
             if any(not p.train for p in self.train_phases):
                 raise ValueError("train_phases: every phase must train something")
         return self
 
     def parts(self):
         """What this run can train: {"lora", "engram"}."""
-        return {"engram"} | ({"lora"} if self.adapter else set())
+        return {"engram"} | ({"lora"} if self.adapter else set()) | ({"tokens"} if self.tokens_lr else set())
 
     def phase_at(self, epoch_pos):
         """The parts trained at this (fractional) epoch position."""
