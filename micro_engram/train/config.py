@@ -6,7 +6,7 @@ to Axolotl are accepted and listed in one warning; any other unknown key is an e
 (nothing is silently ignored).
 """
 import logging
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 
 import yaml
 from pydantic import BaseModel, ConfigDict, model_validator
@@ -30,9 +30,19 @@ IGNORED_FSDP_KEYS = {
 # (full logits never exist), so these are accepted and have nothing to switch
 LOSS_KEYS = {"cut_cross_entropy", "liger_cross_entropy", "liger_fused_linear_cross_entropy",
              "chunked_cross_entropy", "chunked_cross_entropy_num_chunks"}
-# The placeholder QLoRA a 4-bit base needed under Axolotl: gone, and must not come back
-LORA_KEYS = {"adapter", "unfrozen_parameters"}
+# The placeholder QLoRA a 4-bit base needed under Axolotl (rank 1, unfrozen_parameters): gone, and must not
+# come back. A real LoRA (adapter: lora / qlora, lora_r >= 2) trains next to the engram (train.lora).
+LORA_KEYS = {"unfrozen_parameters"}
 LORA_PREFIX = ("lora_", "peft_")
+LORA_KNOWN = {"lora_r", "lora_alpha", "lora_dropout", "lora_target_modules", "lora_target_linear", "lora_lr",
+              "lora_lr_epoch_decay", "peft_use_rslora", "lora_fan_in_fan_out"}
+
+
+class PhaseConfig(BaseModel):
+    """One part of train_phases: until (fractional) epoch `until_epoch`, train what `train` lists."""
+    model_config = ConfigDict(extra="forbid")
+    until_epoch: float
+    train: List[Literal["lora", "engram"]]
 
 
 class DatasetConfig(BaseModel):
@@ -124,6 +134,23 @@ class TrainConfig(MicroEngramArgs):
     loss_chunk_tokens: int = 2048                     # tokens per chunk of the fused loss
     fsdp_config: FsdpConfig = FsdpConfig()
 
+    # --- LoRA (optional): a real adapter on the decoder layers, trained next to the engram ---
+    adapter: Optional[Literal["lora", "qlora"]] = None  # qlora = lora on a load_in_4bit base (same here)
+    lora_r: Optional[int] = None
+    lora_alpha: Optional[float] = None
+    lora_dropout: float = 0.0
+    lora_target_modules: Optional[Union[List[str], str]] = None  # names (q_proj...) or one regex; default q/k/v/o/gate/up/down
+    lora_target_linear: Optional[bool] = None         # Axolotl's switch: the default targets already are every linear
+    peft_use_rslora: bool = False                     # scale alpha / sqrt(r) instead of alpha / r
+    lora_lr: Optional[float] = None                   # the adapter's LR (learning_rate stays the engram tables')
+    lora_lr_epoch_decay: Optional[float] = None       # LR x this at each epoch of the adapter; default micro_engram_lr_epoch_decay
+    # What trains when, in (fractional) epochs of the data, e.g.
+    #   [{until_epoch: 1.0, train: [lora]}, {until_epoch: 1.3, train: [engram]}, {until_epoch: 3.0, train: [lora, engram]}]
+    # A part that is not trained still acts (frozen); an engram that has not trained yet (and has no
+    # init_from) is skipped. Each part warms up when it first trains and its epoch decay counts from
+    # there. Unset: everything configured trains for the whole run.
+    train_phases: Optional[List[PhaseConfig]] = None
+
     # --- checkpoints / logging ---
     save_steps: Optional[int] = None
     save_total_limit: Optional[int] = None
@@ -154,7 +181,40 @@ class TrainConfig(MicroEngramArgs):
             raise ValueError("gradient_checkpointing_kwargs.use_reentrant must be false (frozen inputs get no grads)")
         if self.micro_engram_sharding not in (None, "rows"):
             raise ValueError("micro_engram_sharding must be rows (or unset, which means rows here)")
+        if self.adapter:
+            if not self.lora_r or self.lora_r < 2:
+                raise ValueError("adapter: lora needs lora_r >= 2 (a rank-1 placeholder LoRA is not a thing here: "
+                                 "without an adapter micro_engram.train trains the engram on the frozen base)")
+            if self.lora_alpha is None or not self.lora_lr:
+                raise ValueError("adapter: lora needs lora_alpha and lora_lr (learning_rate is the engram tables' LR)")
+            if self.lr_scheduler not in ("constant", "constant_with_warmup"):
+                raise ValueError("with an adapter the schedule is warmup + micro_engram_lr_epoch_decay / "
+                                 "lora_lr_epoch_decay per part: lr_scheduler must be constant(_with_warmup)")
+        elif any(v is not None for v in (self.lora_r, self.lora_lr)):
+            raise ValueError("lora_r / lora_lr without adapter: lora")
+        if self.train_phases:
+            ends = [p.until_epoch for p in self.train_phases]
+            if ends != sorted(ends) or len(set(ends)) != len(ends) or ends[0] <= 0:
+                raise ValueError(f"train_phases: until_epoch must increase strictly from > 0 (got {ends})")
+            parts = {t for p in self.train_phases for t in p.train}
+            if "lora" in parts and not self.adapter:
+                raise ValueError("train_phases trains lora but no adapter is configured (adapter: lora)")
+            if any(not p.train for p in self.train_phases):
+                raise ValueError("train_phases: every phase must train something")
         return self
+
+    def parts(self):
+        """What this run can train: {"lora", "engram"}."""
+        return {"engram"} | ({"lora"} if self.adapter else set())
+
+    def phase_at(self, epoch_pos):
+        """The parts trained at this (fractional) epoch position."""
+        if not self.train_phases:
+            return self.parts()
+        for p in self.train_phases:
+            if epoch_pos < p.until_epoch - 1e-9:
+                return set(p.train)
+        return set(self.train_phases[-1].train)
 
     @property
     def large_head_policy(self):
@@ -174,11 +234,15 @@ def load_config(path_or_dict):
     else:
         with open(path_or_dict, encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
-    lora = sorted(k for k in raw if k in LORA_KEYS or k.startswith(LORA_PREFIX))
+    lora = sorted(k for k in raw if k in LORA_KEYS or (k.startswith(LORA_PREFIX) and k not in LORA_KNOWN))
     if lora:
         raise ValueError(
             f"remove {', '.join(lora)}: micro_engram.train loads a 4-bit base directly (load_in_4bit: true), "
-            "with no placeholder LoRA, and trains only the engram (no unfrozen_parameters needed)")
+            "with no placeholder LoRA (no unfrozen_parameters needed); a real LoRA is adapter: lora + lora_r / "
+            "lora_alpha / lora_lr")
+    if raw.get("lora_fan_in_fan_out"):
+        raise ValueError("lora_fan_in_fan_out is not supported")
+    raw.pop("lora_fan_in_fan_out", None)
     if raw.get("fsdp_version") not in (None, 2, "2"):
         raise ValueError("only FSDP2 is supported (fsdp_version: 2, or leave it out)")
     import os

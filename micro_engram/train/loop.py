@@ -7,6 +7,8 @@ What runs where, per GPU:
   engram tables   row-sharded (rows.RowTables): own optimizer and clipping, as before
   engram dense    key/value/gate/scales replicated on every GPU, outside FSDP; gradients
                   all-reduced; AdamW (LazyAdamW non-lazy, stochastic rounding for bf16)
+  LoRA (optional) fp32 adapter in the decoder layers, sharded with them by FSDP2; AdamW
+                  (lora_lr). train_phases decides when the adapter and the engram train.
 """
 import json
 import logging
@@ -14,6 +16,7 @@ import math
 import os
 import shutil
 import time
+from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
@@ -23,6 +26,7 @@ from ..rows import ROWS_DIR, ROWS_OPTIM_DIR, RowTables, dist_rank_world
 from ..runconfig import (CONFIG_NAME, _params, _safe_fingerprint, build_config, build_slot, check_canon,
                          engram_requests, epoch_step_scheduler, write_config)
 from ..stats import module_stats
+from . import lora as L
 from . import model as M
 from .data import EpochOfStep, EpochPlan, collate, prepare
 from .offload import ActivationOffload
@@ -30,6 +34,8 @@ from .offload import ActivationOffload
 LOG = logging.getLogger("micro_engram.train")
 STATE_FILE = "trainer_state.json"     # written last: marks a checkpoint complete
 DENSE_FILE = "micro_engram_dense_optim.pt"
+LORA_DCP = "lora_dcp"                 # the adapter + its optimizer state, sharded (resume only)
+RNG_FILE = "rng_state.rank{}.pt"      # each GPU's CPU + CUDA generators (stochastic rounding, dropout)
 
 
 def _log0(msg):
@@ -57,6 +63,7 @@ class Trainer:
         self.cfg = cfg
         self.rank, self.world, self.local, self.device = setup_dist()
         self.ctx = {"ids": None, "pos": None}
+        self.part_start = {}          # part ("lora" / "engram") -> the global step it first trained at
         self.global_step, self.epoch, self.step_in_epoch = 0, 0, 0
         self.wandb = None
         if cfg.tf32 and self.device.type == "cuda":
@@ -125,7 +132,15 @@ class Trainer:
             "base_fingerprint": _safe_fingerprint(cfg.base_model) if self.rank == 0 else None,
         }
 
-        no_grad_upto = self.first_trained if cfg.no_grad_prefix else None
+        self.has_init = any(init_from for _, init_from, _ in engram_requests(cfg))
+        self.engram_train_params = list(self.dense) + [p for s in self.slots if not s.frozen
+                                                       for p in s.engram.row_shards if p.requires_grad]
+        self.lora = L.inject_lora(self.text, cfg) if cfg.adapter else {}
+        self.text_prefix = f"{self.text_name}." if self.text_name else ""
+
+        # with an adapter every layer may need a gradient: checkpoint them all (the no-grad prefix
+        # still applies in the phases where only the engram trains)
+        no_grad_upto = self.first_trained if cfg.no_grad_prefix and not self.lora else None
         M.checkpointing(model, self.text, cfg, no_grad_upto)
         model.train()
 
@@ -161,6 +176,13 @@ class Trainer:
                               sparse_grads=bool(cfg.sparse_row_grads and opt in ("lazy_adam", "rowwise_adam")))
         if cfg.optimizer and not str(cfg.optimizer).startswith("adamw"):
             _log0(f"[micro_engram] optimizer: {cfg.optimizer} is not used; key/value/scales use AdamW")
+        self.lora_named = L.lora_params(self.lora)  # after sharding: the DTensor parameters
+        self.lora_params = [p for _, p in self.lora_named]
+        self.lora_opt = None
+        if self.lora_params:
+            self.lora_opt = torch.optim.AdamW(self.lora_params, lr=a.lora_lr, betas=(a.adam_beta1, a.adam_beta2),
+                                              eps=a.adam_epsilon, weight_decay=a.weight_decay,
+                                              fused=self.device.type == "cuda")
 
         self.total_steps = self._count_steps()
         self.scheduler = self._scheduler()
@@ -211,7 +233,18 @@ class Trainer:
         cfg = self.cfg
         warm = cfg.warmup_steps if cfg.warmup_steps is not None else (
             math.ceil(cfg.warmup_ratio * self.total_steps) if cfg.warmup_ratio else 0)
+        if cfg.lr_scheduler == "constant":
+            warm = 0
         self.warmup = warm
+        self.phased = bool(self.lora or cfg.train_phases)
+        if self.phased:  # per part: warmup from its first step, epoch decay counted from its first epoch
+            self.epoch_of = EpochOfStep(self.plan)
+            _log0(f"[micro_engram] LR per part: warmup {warm} steps from the part's first step, then "
+                  f"x{cfg.micro_engram_lr_epoch_decay or 1} (engram) / "
+                  f"x{self._decay('lora')} (lora) at each epoch it trains; phases: "
+                  + (", ".join(f"<{p.until_epoch}: {'+'.join(p.train)}" for p in cfg.train_phases)
+                     if cfg.train_phases else "everything, the whole run"))
+            return None
         if cfg.micro_engram_lr_epoch_decay:
             self.epoch_of = EpochOfStep(self.plan)
             return epoch_step_scheduler(self.dense_opt, self.total_steps, warm, float(cfg.num_epochs),
@@ -227,17 +260,56 @@ class Trainer:
         return get_scheduler(name, self.dense_opt, num_warmup_steps=warm, num_training_steps=self.total_steps,
                              scheduler_specific_kwargs=kw or None)
 
+    def _decay(self, part):
+        cfg = self.cfg
+        if part == "lora" and cfg.lora_lr_epoch_decay is not None:
+            return cfg.lora_lr_epoch_decay
+        return cfg.micro_engram_lr_epoch_decay or 1.0
+
+    def _part_factor(self, part, step):
+        """LR multiple of `part` at global step `step` (phased runs)."""
+        s0 = self.part_start.get(part, step)
+        k = step - s0
+        if self.warmup and k < self.warmup:
+            w = k / self.warmup
+        else:
+            w = 1.0
+        return w * self._decay(part) ** (self.epoch_of(step) - self.epoch_of(s0))
+
+    @contextmanager
+    def _engram_flags(self):
+        """requires_grad of the trained engrams as at build time: RowTables reads it as "this engram is
+        trained" (what to save / load). The phases switch it off only to stop gradients."""
+        prev = [p.requires_grad for p in self.engram_train_params]
+        for p in self.engram_train_params:
+            p.requires_grad_(True)
+        try:
+            yield
+        finally:
+            for p, r in zip(self.engram_train_params, prev):
+                p.requires_grad_(r)
+
+    def _epoch_pos(self):
+        return self.epoch + self.step_in_epoch / max(1, self.plan.steps_per_epoch(self.epoch))
+
     def _report(self):
         n_dense = sum(p.numel() for p in self.dense)
         n_rows = sum(p.numel() for p in self.rows.params() if p.requires_grad)
-        n_base_train = sum(p.numel() for p in self.text.parameters() if p.requires_grad) - n_dense
+        lora_ids = {id(p) for p in self.lora_params}
+        n_lora = sum(p.numel() for p in self.lora_params)
+        n_base_train = sum(p.numel() for p in self.text.parameters() if p.requires_grad and id(p) not in lora_ids) - n_dense
         n_4bit = sum(1 for m in self.text.modules() if type(m).__name__ == "Linear4bit")
         parts = []
         for s in self.slots:
             parts.append(f"layer {s.layer}{' (frozen)' if s.frozen else ''}: "
                          f"{sum(p.numel() for p in s.engram.row_shards) / 1e6:.1f}M table params on this GPU, "
                          f"{sum(p.numel() for p in s.engram.parameters()) / 1e6:.1f}M dense")
-        _log0(f"[micro_engram] trainable: engram only ({n_rows / 1e6:.1f}M table params on this GPU + "
+        if self.lora:
+            _log0(f"[micro_engram] LoRA: {len(self.lora)} projections, r {self.cfg.lora_r}, alpha {self.cfg.lora_alpha}"
+                  f"{' (rsLoRA)' if self.cfg.peft_use_rslora else ''}, {n_lora / 1e6:.1f}M params on this GPU "
+                  f"(fp32, sharded), lr {self.cfg.lora_lr}")
+        _log0(f"[micro_engram] trainable: {'LoRA + engram' if self.lora else 'engram only'} ("
+              f"{n_rows / 1e6:.1f}M table params on this GPU + "
               f"{n_dense / 1e6:.1f}M dense); base: frozen{', ' + str(n_4bit) + ' NF4 layers' if n_4bit else ''}; "
               + "; ".join(parts))
         if n_base_train:
@@ -265,14 +337,16 @@ class Trainer:
             # sliding layers would attend across the documents packed in a row. Every row starts
             # a document (position 0) and labels never cross rows, so this changes nothing else.
             ids, pos, labels = (t.reshape(1, -1) for t in (ids, pos, labels))
-        self.ctx["ids"], self.ctx["pos"] = ids, pos
+        # an engram that has not trained yet is a no-op: skip it (no ids -> its hook returns the layer's output)
+        self.ctx["ids"], self.ctx["pos"] = (ids, pos) if self.engram_on else (None, None)
         emb = self.vocab.embed(ids)
         kw = {}
         if getattr(self.text, "hidden_size_per_layer_input", 0):
             with torch.no_grad():
                 kw["per_layer_inputs"] = self.text.get_per_layer_inputs(ids)
         off = self.offload.context() if self.offload else _null()
-        with off, M.grad_from_layer(self.text, self.first_trained, self.cfg.no_grad_prefix):
+        prefix = self.cfg.no_grad_prefix and self.engram_training and not self.lora_training
+        with off, M.grad_from_layer(self.text, self.first_trained, prefix):
             out = self.text(inputs_embeds=emb, position_ids=pos, attention_mask=None, use_cache=False, **kw)
         h = out.last_hidden_state.reshape(-1, out.last_hidden_state.shape[-1])
         total, _ = self.vocab.loss_sum(h, labels.reshape(-1))
@@ -282,8 +356,25 @@ class Trainer:
         self.ctx["ids"] = self.ctx["pos"] = None
         return total.detach()
 
+    def _set_phase(self):
+        """What trains in this step (train_phases), and switch the parts accordingly."""
+        active = self.cfg.phase_at(self._epoch_pos()) & self.cfg.parts()
+        for part in sorted(active):
+            self.part_start.setdefault(part, self.global_step)
+        self.lora_training = "lora" in active and bool(self.lora)
+        self.engram_training = "engram" in active
+        L.set_trainable(self.lora, self.lora_training)
+        for p in self.engram_train_params:
+            p.requires_grad_(self.engram_training)
+        self.engram_on = self.engram_training or "engram" in self.part_start or self.has_init
+        return active
+
+    # defaults for code that calls forward_loss without a step (tests)
+    lora_training, engram_training, engram_on = False, True, True
+
     def train_step(self, micro):
         """One optimizer step over the gradient_accumulation_steps micro-batches."""
+        active = self._set_phase()
         batches = [self._micro_batch(b) for b in micro]
         count = torch.stack([(b["labels"] != -100).sum() for b in batches]).sum().float()
         if self.world > 1:
@@ -297,20 +388,45 @@ class Trainer:
             loss += self.forward_loss(b, scale)
         if self.world > 1:
             dist.all_reduce(loss)
-            self._reduce_dense()
-        dense_norm = torch.nn.utils.clip_grad_norm_(self.dense, self.cfg.max_grad_norm or float("inf"))
-        table_norm = self.rows.clip(self.cfg.max_grad_norm)
-        g0 = self.dense_opt.param_groups[0]
-        dense_lr = g0["lr"]
-        lr = self.cfg.learning_rate * self._lr_factor()  # the tables: learning_rate, same schedule
-        self.dense_opt.step()
-        self.rows.step(lr)
-        self.dense_opt.zero_grad(set_to_none=True)
-        self.scheduler.step()
         mean = float(loss / count)
-        return {"loss": mean, "ppl": math.exp(min(mean, 50.0)), "grad_norm": float(dense_norm),
-                "table_grad_norm": table_norm,
-                "learning_rate": lr, "dense_lr": dense_lr, "tokens": int(count)}
+        out = {"loss": mean, "ppl": math.exp(min(mean, 50.0)), "tokens": int(count)}
+        if self.phased:
+            out["phase"] = "+".join(sorted(active))
+        if self.engram_training:
+            if self.world > 1:
+                self._reduce_dense()
+            dense_norm = torch.nn.utils.clip_grad_norm_(self.dense, self.cfg.max_grad_norm or float("inf"))
+            table_norm = self.rows.clip(self.cfg.max_grad_norm)
+            f = self._part_factor("engram", self.global_step) if self.phased else self._lr_factor()
+            if self.phased:
+                for g in self.dense_opt.param_groups:
+                    g["lr"] = self.dense_lr * f
+            dense_lr = self.dense_opt.param_groups[0]["lr"]
+            lr = self.cfg.learning_rate * f  # the tables: learning_rate, same schedule
+            self.dense_opt.step()
+            self.rows.step(lr)
+            out.update({"grad_norm": float(dense_norm), "table_grad_norm": table_norm, "learning_rate": lr,
+                        "dense_lr": dense_lr})
+        self.dense_opt.zero_grad(set_to_none=True)
+        if self.lora_training:
+            if self.world > 1 and dist.get_backend() == "gloo":
+                # FSDP2 reduce-scatters with ReduceOp.AVG; gloo sums instead (CPU runs / tests):
+                # same gradient as NCCL's average
+                for p in self.lora_params:
+                    if p.grad is not None:
+                        p.grad.div_(self.world)
+            norm = torch.nn.utils.clip_grad_norm_(self.lora_params, self.cfg.max_grad_norm or float("inf"))
+            norm = norm.full_tensor() if hasattr(norm, "full_tensor") else norm
+            lora_lr = self.cfg.lora_lr * self._part_factor("lora", self.global_step)
+            for g in self.lora_opt.param_groups:
+                g["lr"] = lora_lr
+            self.lora_opt.step()
+            out.update({"lora_grad_norm": float(norm), "lora_lr": lora_lr})
+        if self.lora_opt is not None:
+            self.lora_opt.zero_grad(set_to_none=True)
+        if self.scheduler is not None:
+            self.scheduler.step()
+        return out
 
     def _lr_factor(self):
         """Where the schedule is now (warmup, decay, ...), as a multiple of the base LR."""
@@ -388,7 +504,12 @@ class Trainer:
             self.pbar = None
         if saved != self.global_step:
             self.save_checkpoint()
-        self.rows.save(os.path.join(cfg.output_dir, ROWS_DIR))
+        with self._engram_flags():
+            self.rows.save(os.path.join(cfg.output_dir, ROWS_DIR))
+        if self.lora:
+            L.save_adapter(self.lora, cfg.output_dir, self.text_prefix, cfg, self.rank)
+            _log0(f"[micro_engram] LoRA adapter (PEFT format): {cfg.output_dir}/{L.ADAPTER_WEIGHTS}; merge it "
+                  f"into the base with merge_lora.py, then serve the merged model with this engram")
         if self.rank == 0:
             write_config(build_config(self.base_conf, self.slots, lambda s: ROWS_DIR), cfg.output_dir)
             _log0(f"[micro_engram] done: {cfg.output_dir}/{ROWS_DIR} holds the engram; serve it with "
@@ -482,20 +603,32 @@ class Trainer:
         """checkpoint-N (resumable, rotated); `keep` = an epoch mark: also its engram in kept/ for good."""
         cfg = self.cfg
         folder = os.path.join(cfg.output_dir, f"checkpoint-{self.global_step}")
-        self.rows.save(os.path.join(folder, ROWS_DIR), os.path.join(folder, ROWS_OPTIM_DIR))
+        with self._engram_flags():
+            self.rows.save(os.path.join(folder, ROWS_DIR), os.path.join(folder, ROWS_OPTIM_DIR))
+        if self.lora:
+            L.save_adapter(self.lora, folder, self.text_prefix, cfg, self.rank)
+            self._lora_dcp("save", os.path.join(folder, LORA_DCP))
+        os.makedirs(folder, exist_ok=True)
+        torch.save({"cpu": torch.get_rng_state(),
+                    "cuda": torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None},
+                   os.path.join(folder, RNG_FILE.format(self.rank)))
+        dist.barrier()  # every rank's files are on disk before rank 0 marks the checkpoint complete
         if self.rank == 0:
-            torch.save({"dense_optimizer": self.dense_opt.state_dict(), "scheduler": self.scheduler.state_dict(),
+            torch.save({"dense_optimizer": self.dense_opt.state_dict(),
+                        "scheduler": self.scheduler.state_dict() if self.scheduler is not None else None,
                         "rng": torch.get_rng_state()}, os.path.join(folder, DENSE_FILE))
             write_config(build_config(self.base_conf, self.slots, lambda s: ROWS_DIR), folder)
             write_config(build_config(self.base_conf, self.slots,
                                       lambda s: f"checkpoint-{self.global_step}/{ROWS_DIR}"), cfg.output_dir)
             with open(os.path.join(folder, STATE_FILE), "w") as f:
                 json.dump({"global_step": self.global_step, "epoch": self.epoch, "step_in_epoch": self.step_in_epoch,
-                           "total_steps": self.total_steps, "trainer": "micro_engram.train"}, f, indent=2)
+                           "total_steps": self.total_steps, "trainer": "micro_engram.train",
+                           "part_start": self.part_start, "lora": bool(self.lora)}, f, indent=2)
             fsync_tree(folder)  # on disk before an older checkpoint is deleted (power loss)
             if keep is not None:
                 d = keep_checkpoint(folder, cfg.output_dir, keep, self.global_step,
-                                    RESUME_ONLY + (ROWS_OPTIM_DIR, DENSE_FILE))
+                                    RESUME_ONLY + (ROWS_OPTIM_DIR, DENSE_FILE, LORA_DCP)
+                                    + tuple(RNG_FILE.format(r) for r in range(self.world)))
                 _log0(f"[micro_engram] kept for good (no optimizer state): {d}")
             self._rotate()
         dist.barrier()
@@ -527,24 +660,52 @@ class Trainer:
         if st.get("trainer") != "micro_engram.train":
             raise ValueError(f"{ckpt} was written by another trainer (Axolotl?): start from it with "
                              f"micro_engram_init_from instead of resuming")
-        n, opt = self.rows.load(os.path.join(ckpt, ROWS_DIR), os.path.join(ckpt, ROWS_OPTIM_DIR))
+        if bool(st.get("lora")) != bool(self.lora):
+            raise ValueError(f"{ckpt} was trained {'with' if st.get('lora') else 'without'} a LoRA adapter, this "
+                             f"run {'has' if self.lora else 'has no'} adapter: resume with the same setup")
+        with self._engram_flags():
+            n, opt = self.rows.load(os.path.join(ckpt, ROWS_DIR), os.path.join(ckpt, ROWS_OPTIM_DIR))
         self._load_dense(os.path.join(ckpt, ROWS_DIR))
         blob = torch.load(os.path.join(ckpt, DENSE_FILE), map_location="cpu", weights_only=False)
         self.dense_opt.load_state_dict(blob["dense_optimizer"])
-        self.scheduler.load_state_dict(blob["scheduler"])
+        if self.lora:
+            self._lora_dcp("load", os.path.join(ckpt, LORA_DCP))
+        self.part_start = {k: int(v) for k, v in (st.get("part_start") or {}).items()}
+        rng = os.path.join(ckpt, RNG_FILE.format(self.rank))
+        if os.path.isfile(rng):  # the bf16 stochastic rounding draws from these: same noise as without the stop
+            r = torch.load(rng, map_location="cpu", weights_only=False)
+            torch.set_rng_state(r["cpu"])
+            if r.get("cuda") is not None and self.device.type == "cuda":
+                torch.cuda.set_rng_state(r["cuda"], self.device)
         self.global_step, self.epoch, self.step_in_epoch = st["global_step"], st["epoch"], st["step_in_epoch"]
-        if cfg.micro_engram_lr_epoch_decay:  # the decay counts epochs from here (the dataset may have changed)
+        if cfg.micro_engram_lr_epoch_decay or self.phased:  # epochs count from here (the dataset may have changed)
             self.epoch_of.resume(self.global_step, self.epoch, self.step_in_epoch)
-        # the YAML's LRs win over the checkpoint's (so they can be changed when resuming)
-        self.scheduler.base_lrs = [self.dense_lr]
-        for g in self.dense_opt.param_groups:
-            g["initial_lr"] = self.dense_lr
-            g["lr"] = self.dense_lr * self._lr_factor()
+        if self.scheduler is not None:
+            self.scheduler.load_state_dict(blob["scheduler"])
+            # the YAML's LRs win over the checkpoint's (so they can be changed when resuming)
+            self.scheduler.base_lrs = [self.dense_lr]
+            for g in self.dense_opt.param_groups:
+                g["initial_lr"] = self.dense_lr
+                g["lr"] = self.dense_lr * self._lr_factor()
         if st.get("total_steps") not in (None, self.total_steps):
             _log0(f"[micro_engram] resume: the run now has {self.total_steps} steps (checkpoint said "
                   f"{st['total_steps']}); the LR schedule follows the new count")
         _log0(f"[micro_engram] resumed from {ckpt}: step {self.global_step}, epoch {self.epoch} "
               f"(+{self.step_in_epoch} steps), {n} tables" + ("" if opt else ", NO table optimizer state"))
+
+    def _lora_dcp(self, how, folder):
+        """The adapter's shards + its AdamW state, through torch.distributed.checkpoint (any rank
+        layout reads back; collective)."""
+        import torch.distributed.checkpoint as dcp
+        from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict, set_optimizer_state_dict
+
+        state = {"lora": {n: p for n, p in self.lora_named},
+                 "optim": get_optimizer_state_dict(self.text, self.lora_opt)}
+        if how == "save":
+            dcp.save(state, checkpoint_id=folder)
+            return
+        dcp.load(state, checkpoint_id=folder)
+        set_optimizer_state_dict(self.text, self.lora_opt, state["optim"])
 
     def _load_dense(self, folder):
         """Key/value/gate/scales of the trained engrams from a micro_engram_rows checkpoint."""

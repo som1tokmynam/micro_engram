@@ -247,8 +247,9 @@ def build_slot(spec, init_from, frozen, model, text_cfg, canon, dtype=None, shar
         from .rows import dist_rank_world
 
         rank, world = dist_rank_world()
-        dev = (torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0))) if torch.cuda.is_available()
-               else torch.device("cpu"))
+        # on the trainer's device: MICRO_ENGRAM_CPU=1 runs on CPU even where a GPU exists (train.loop.setup_dist)
+        on_gpu = torch.cuda.is_available() and os.environ.get("MICRO_ENGRAM_CPU") != "1"
+        dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0))) if on_gpu else torch.device("cpu")
         _, layer_dtype = layer_device_dtype(find_text_layers(model)[1][spec["layer"]])
         # Before attach_engram: that moves the engram to its layer's device, which is meta on
         # ranks > 0 with cpu_ram_efficient_loading (rank 0's state dict is broadcast later, but

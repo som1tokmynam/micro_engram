@@ -82,6 +82,20 @@ micro_engram_lr_epoch_decay: 0.5     # LR halves at each epoch start (replaces l
 # micro_engram_memory_snapshot: 2    # diagnostics: CUDA memory snapshot of N steps (slow)
 # micro_engram_save_steps / micro_engram_save_trainable_only: accepted for old YAMLs, unused
 
+# ============================ LoRA + phases (optional) ============================
+# A real adapter trained in the same run; train_phases says what trains when (README: "LoRA and training phases").
+# adapter: qlora
+# lora_r: 128
+# lora_alpha: 128
+# peft_use_rslora: true
+# lora_lr: 2.0e-5                      # the adapter's LR (learning_rate below stays the engram tables')
+# lora_lr_epoch_decay: 0.5             # default: micro_engram_lr_epoch_decay
+# train_phases:
+#   - {until_epoch: 1.0, train: [lora]}          # SFT only
+#   - {until_epoch: 1.3, train: [engram]}        # engram alone (LoRA frozen, still applied)
+#   - {until_epoch: 3.0, train: [lora, engram]}  # both
+# num_epochs: 3                        # set below
+
 # ============================ training ============================
 micro_batch_size: 1                  # rows are flattened to one varlen row anyway
 gradient_accumulation_steps: 3

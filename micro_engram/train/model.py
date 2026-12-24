@@ -1,5 +1,5 @@
-"""Model side of micro_engram.train: load the frozen base (bf16 or bitsandbytes NF4, no
-LoRA), apply the Gemma 4 kernels, attach the engrams, shard with FSDP2."""
+"""Model side of micro_engram.train: load the frozen base (bf16 or bitsandbytes NF4), apply the
+Gemma 4 kernels, attach the engrams (and the optional LoRA, train.lora), shard with FSDP2."""
 import inspect
 import logging
 import os
@@ -277,7 +277,12 @@ def shard_model(text, cfg, mesh, engram_params):
     if cfg.fsdp_config.offload_params:
         kw["offload_policy"] = CPUOffloadPolicy(pin_memory=os.environ.get("FSDP_CPU_OFFLOAD_PIN_MEMORY", "1") != "0")
     ignored = set(engram_params)
+    from .lora import LoRAAdapter
+
     for layer in text.layers:
+        for m in layer.modules():  # LoRA A / B (fp32): units of their own, before their bf16 / NF4 layer
+            if isinstance(m, LoRAAdapter):
+                fully_shard(m, reshard_after_forward=cfg.fsdp_config.reshard_after_forward, **kw)
         fully_shard(layer, reshard_after_forward=cfg.fsdp_config.reshard_after_forward,
                     ignored_params=ignored & set(layer.parameters()) or None, **kw)
     fully_shard(text, reshard_after_forward=cfg.fsdp_config.reshard_after_forward,
