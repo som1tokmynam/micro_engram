@@ -270,6 +270,8 @@ For ordinary (Q)LoRA SFT in Axolotl, `micro_engram.axolotl_port` is a separate, 
 
 ## Helper scripts
 
+`inspect_train_data.py run.yaml` shows what a micro_engram.train run trains on (same config, code and cache): a summary (trained share, end-of-turn tokens, thinking blocks, new name tokens) and samples with the trained text in green; `--axolotl` prints `token(label, id)` like `axolotl preprocess --debug`, `--html` a page. Its first run fills the dataset cache training reads.
+
 | Script | What it does |
 |---|---|
 | `zero_ngram_order.py SRC [--order 4] [--scale 0.5] [--layer-scale 29=0.5] --out DIR` | Copy an engram (config, checkpoint or output_dir) with some n-gram orders' tables zeroed and/or its injection scaled down (all engrams, or one layer): quick tests of "is it the 4-grams?" and "is it just too strong?" without retraining. Writes `consolidated.pth` + `micro_engram_config.json` |
