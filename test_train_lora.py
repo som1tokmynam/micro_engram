@@ -15,6 +15,9 @@ Same tiny Gemma 4 / data as test_train.py, 2 processes on gloo:
      a trainable embedding; a step changes exactly those rows of the vocab shard; resume across a
      phase change is exact; merge_lora.py patches them (and merges the LoRA) into a model that gives
      the trainer's loss
+  9. the whole table (embedding_lr): each GPU's rows' gradient (input + tied head side) matches HF;
+     with tokens_lr the table moves and the new rows keep their own values; resume is exact;
+     merge_lora.py writes the trained table and the merged model gives the trainer's loss
 """
 import subprocess
 import json
@@ -331,6 +334,105 @@ def worker(rank, world, port, root, model_dir, data, q):
                                                                             ignore_index=-100))
     dist.barrier()
     del t12
+
+    # 9. the whole table
+    ecfg = lora_cfg(root, model_dir, data, os.path.join(root, "emb_a"), embedding_lr=2e-3, lr_scheduler="constant",
+                    train_phases=[{"until_epoch": 1.0, "train": ["embeddings"]}])
+    t13 = _trainer(ecfg)
+    t13._set_phase()
+    t13._tokens_begin()
+    t13.forward_loss(mb, world / float(cnt))
+    G = t13._embeddings_grad().cpu()
+    refE = copy.deepcopy(ref)
+    for p_ in refE.parameters():
+        p_.requires_grad_(False)
+    emb_w = refE.get_input_embeddings().weight
+    emb_w.requires_grad_(True)
+    tot = torch.zeros(())
+    for b in gathered:
+        lg = refE(input_ids=b["input_ids"].reshape(1, -1), position_ids=b["position_ids"].reshape(1, -1)).logits
+        tot = tot + torch.nn.functional.cross_entropy(lg.float().reshape(-1, V), b["labels"].reshape(-1),
+                                                      ignore_index=-100, reduction="sum")
+    (tot / float(cnt)).backward()
+    gr = emb_w.grad[t13.vocab.start:t13.vocab.start + t13.vocab.rows].float()
+    res["emb_cos"] = float(torch.nn.functional.cosine_similarity(G.reshape(-1), gr.reshape(-1), dim=0))
+    res["emb_norm_ratio"] = float(G.norm() / gr.norm())
+    del refE, t13
+
+    # table + new rows together: the table moves, the new rows stay their own part's values
+    bcfg = lora_cfg(root, model_dir, data, os.path.join(root, "emb_b"), embedding_lr=2e-3, tokens_lr=5e-3,
+                    new_tokens=tok_json, lr_scheduler="constant",
+                    train_phases=[{"until_epoch": 0.5, "train": ["embeddings", "tokens"]},
+                                  {"until_epoch": 1.0, "train": ["lora", "embeddings", "tokens", "engram"]}])
+    t14 = _trainer(bcfg)
+    w0 = t14.vocab.weight.detach().clone()
+    t14.train_step(t14.plan.micro_batches(0, 0, rank))
+    t14.global_step += 1
+    t14.step_in_epoch += 1
+    moved = (t14.vocab.weight.detach() != w0).any(dim=1).float().mean()
+    res["emb_moved_share"] = float(moved)
+    res["emb_newrows_own"] = torch.equal(t14.vocab.weight[t14.tok_own_loc].detach(),
+                                         t14.tok_rows.detach()[t14.tok_own_pos].to(t14.vocab.weight.dtype))
+    del t14
+
+    # resume across the phase change, everything training
+    rcfg = {**bcfg, "output_dir": os.path.join(root, "emb_r")}
+    t15 = _trainer(rcfg)
+    spe = t15.plan.steps_per_epoch(0)
+    half = spe // 2
+    for k in range(spe):
+        if k == half - 1:
+            t15.save_checkpoint()
+        t15.train_step(t15.plan.micro_batches(0, k, rank))
+        t15.global_step += 1
+        t15.step_in_epoch += 1
+    end_w, end_t, end_l = t15.vocab.weight.detach().clone(), t15.tok_rows.detach().clone(), lora_state(t15)
+    del t15
+    t16 = _trainer({**rcfg, "resume_from_checkpoint": os.path.join(root, "emb_r", f"checkpoint-{half - 1}")})
+    t16._maybe_resume()
+    for k in range(t16.step_in_epoch, spe):
+        t16.train_step(t16.plan.micro_batches(0, k, rank))
+        t16.global_step += 1
+        t16.step_in_epoch += 1
+    res["emb_resume_same"] = torch.equal(end_w, t16.vocab.weight.detach()) and torch.allclose(
+        end_t, t16.tok_rows.detach(), atol=1e-6) and all(torch.allclose(end_l[k], v, atol=1e-6)
+                                                         for k, v in lora_state(t16).items())
+    del t16
+
+    # merge: LoRA + the trained table + the new rows
+    mcfg2 = {**bcfg, "output_dir": os.path.join(root, "emb_m"),
+             "train_phases": [{"until_epoch": 1.0, "train": ["lora", "embeddings", "tokens"]}]}
+    t17 = _trainer(mcfg2)
+    for k in range(3):
+        t17.train_step(t17.plan.micro_batches(0, k, rank))
+        t17.global_step += 1
+        t17.step_in_epoch += 1
+    t17.save_checkpoint()
+    with torch.no_grad():
+        t17.ctx["ids"], t17.ctx["pos"] = None, None
+        h = t17.text(inputs_embeds=t17.vocab.embed(ids), position_ids=mb["position_ids"].reshape(1, -1),
+                     attention_mask=None, use_cache=False).last_hidden_state
+        tl, _ = t17.vocab.loss_sum(h.reshape(-1, h.shape[-1]), mb["labels"].reshape(-1))
+    res["emerge_trainer_loss"] = float(tl / mb["labels"].ne(-100).sum())
+    full = [None] * world
+    dist.all_gather_object(full, t17.vocab.weight.detach().cpu())
+    ck = os.path.join(root, "emb_m", "checkpoint-3")
+    dist.barrier()
+    if rank == 0:
+        merged = os.path.join(root, "merged_emb")
+        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "merge_lora.py"),
+                            model_dir, ck, merged], capture_output=True, text=True)
+        res["emerge_rc"] = r.returncode
+        res["emerge_err"] = (r.stdout + r.stderr)[-800:]
+        if r.returncode == 0:
+            mm = Gemma4ForCausalLM.from_pretrained(merged, dtype=torch.bfloat16, attn_implementation="sdpa")
+            res["emerge_table_ok"] = torch.equal(mm.get_input_embeddings().weight.detach(), torch.cat(full))
+            with torch.no_grad():
+                lg = mm(input_ids=ids, position_ids=mb["position_ids"].reshape(1, -1)).logits.float()
+                res["emerge_loss"] = float(torch.nn.functional.cross_entropy(lg.reshape(-1, V), mb["labels"].reshape(-1),
+                                                                             ignore_index=-100))
+    dist.barrier()
+    del t17
     q.put((rank, res))
     dist.destroy_process_group()
 
@@ -419,6 +521,19 @@ def main():
               and abs(r0["merge_loss"] - r0["merge_trainer_loss"]) < 2e-2 * r0["merge_trainer_loss"],
               f"rc {r0.get('merge_rc')}, rows {r0.get('merge_rows_ok')}, merged {r0.get('merge_loss')} vs trainer "
               f"{r0['merge_trainer_loss']}; {r0.get('merge_err', '')[-300:] if r0.get('merge_rc') else ''}")
+        check("whole table: each GPU's rows' gradient (input + tied head side) matches HF",
+              all(res[r]["emb_cos"] > 0.97 and abs(res[r]["emb_norm_ratio"] - 1) < 0.05 for r in res),
+              [(round(res[r]["emb_cos"], 4), round(res[r]["emb_norm_ratio"], 4)) for r in res])
+        check("whole table + new rows: the table moves, the new rows keep their own part's values",
+              all(res[r]["emb_moved_share"] > 0.9 and res[r]["emb_newrows_own"] for r in res),
+              [(res[r]["emb_moved_share"], res[r]["emb_newrows_own"]) for r in res])
+        check("whole table: resume across a phase change is exact (table, its optimizer, new rows, LoRA)",
+              all(res[r]["emb_resume_same"] for r in res))
+        check("merge_lora.py writes the trained table (+ new rows, LoRA): merged model == the trainer's loss",
+              r0.get("emerge_rc") == 0 and r0.get("emerge_table_ok")
+              and abs(r0["emerge_loss"] - r0["emerge_trainer_loss"]) < 2e-2 * r0["emerge_trainer_loss"],
+              f"rc {r0.get('emerge_rc')}, table {r0.get('emerge_table_ok')}, merged {r0.get('emerge_loss')} vs trainer "
+              f"{r0['emerge_trainer_loss']}; {r0.get('emerge_err', '')[-300:] if r0.get('emerge_rc') else ''}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print(f"\n{'ALL PASSED' if not FAIL else f'{len(FAIL)} FAILED: {FAIL}'}")

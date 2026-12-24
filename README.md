@@ -221,12 +221,14 @@ lora_alpha: 128
 peft_use_rslora: true                # scale alpha / sqrt(r)
 lora_lr: 2.0e-5                      # the adapter's LR; learning_rate stays the engram tables'
 # lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]   # default (or one regex)
-micro_engram_lr_epoch_decay: 0.5     # LR x0.5 at each epoch of each part (lora_lr_epoch_decay: the adapter's own)
+embedding_lr: 5.0e-6                 # the whole tied embedding / head (every row)
+tokens_lr: 1.0e-4                    # the new-token rows (tribe_tokens.json): their own, higher LR
+micro_engram_lr_epoch_decay: 0.5     # LR x0.5 at each epoch of each part (lora_ / tokens_ / embedding_lr_epoch_decay: own)
 num_epochs: 3
 train_phases:                        # what trains when, in (fractional) epochs of the data
-  - {until_epoch: 1.0, train: [lora]}          # epoch 1: SFT only (the engram is skipped: it is a no-op until it trains)
-  - {until_epoch: 1.3, train: [engram]}        # 30% of epoch 2: the engram alone, LoRA frozen but still applied
-  - {until_epoch: 3.0, train: [lora, engram]}  # the rest: both
+  - {until_epoch: 1.0, train: [lora, embeddings, tokens]}          # epoch 1: SFT only (the engram is a no-op until it trains)
+  - {until_epoch: 1.3, train: [engram]}                            # 30% of epoch 2: the engram alone, the rest frozen but applied
+  - {until_epoch: 3.0, train: [lora, embeddings, tokens, engram]}  # the rest: everything
 ```
 
 - Each part warms up (`warmup_steps` / `warmup_ratio`) from its own first step, and its epoch decay counts from its own first epoch: above, LoRA runs x1, x0.5, x0.25 per epoch; the engram x1 for the rest of epoch 2, then x0.5.
@@ -235,7 +237,9 @@ train_phases:                        # what trains when, in (fractional) epochs 
 - LoRA weights are fp32 masters (bf16 compute), each A/B pair an FSDP2 unit of its own (FSDP2 before torch 2.9 wants one dtype per unit). Its AdamW is fused on CUDA.
 - Every checkpoint (and `output_dir` at the end) holds a PEFT-format adapter (`adapter_model.safetensors`, `adapter_config.json`): `merge_lora.py` and PEFT read it like Axolotl's. Merge it into the base, then serve the merged model with the engram from the same run: the two were trained together.
 - `lora_dcp/` in each checkpoint holds the adapter's shards and AdamW state for resume (any GPU count). Resume restores the phase starts, both parts' optimizers and every GPU's random state (bf16 stochastic rounding), so a resumed run continues exactly.
-- Embeddings / lm_head stay frozen here (they are the vocab-parallel `VocabShard`).
+- **`embedding_lr`**: every row of the tied embedding / head trains, on each GPU's own rows of the vocab split (no GPU holds the whole table): input-side gradients come back through the row lookup, the head side from the loss; bf16 rows with stochastic rounding, row-wise Adam (~1.4 GB per GPU on 6 GPUs for Gemma 4, plus a short fp32 copy of the GPU's rows during the update). Checkpoints and `output_dir` hold the table as `micro_engram_base_params.rank*.{safetensors,json}` (bf16, ~2.8 GB for all GPUs; resume needs the same GPU count); `merge_lora.py` replaces `embed_tokens` with it (the head is tied: it comes along).
+- **`tokens_lr`** (`new_tokens`: a `tribe_tokens.json`, default the tokenizer folder's): only the new-token rows, as one fp32 parameter on every GPU, input and head side, their own LR; with `embedding_lr` the table update leaves them alone. Saved as `micro_engram_new_rows.safetensors` (ids + rows), which `merge_lora.py` patches in.
+- While the table or the new rows train, every layer runs a backward on every GPU (FSDP gathers each layer's weights in it: a GPU skipping it would hang the others).
 
 ### Checkpoints, resume, output
 
@@ -256,7 +260,7 @@ stdout and `output_dir/train_log.jsonl` (and wandb with `wandb_project`), one JS
 
 ### Not supported
 
-Trainable embeddings / lm_head, an eval split, `fsdp_config.activation_checkpointing`, models whose output head is not tied to the embedding.
+An untied output head, an eval split, `fsdp_config.activation_checkpointing`, models whose output head is not tied to the embedding.
 
 The Axolotl plugin this project started as was removed after the new trainer matched it on GPUs; `git checkout axolotl-plugin-final` has its last version.
 
@@ -400,7 +404,7 @@ Run them from the repo root:
 
 ```bash
 python test_train.py                          # micro_engram.train (2 procs): data, config, loss vs HF, no-grad prefix, resume, sparse grads, dense LR, hybrid attention, meta loading
-python test_train_lora.py                     # LoRA + train_phases (2 procs): config, phases (what moves / runs), gradients vs HF + adapter, PEFT export, resume across a phase, LR per part
+python test_train_lora.py                     # LoRA + train_phases + new rows + whole table (2 procs): phases, gradients vs HF, PEFT export, exact resume, merge_lora.py end to end
 python test_train_lora_gpu.py                 # GPU (any small card): LoRA on an NF4 base, fused AdamW, Trainer.train() through the phases, exact resume with bf16 stochastic rounding
 python test_gate.py                           # all gate modes: no-op start, gradients, bf16, checkpoint names; weight stats
 python test_canon.py                          # token-merge hashing and state-dict compatibility

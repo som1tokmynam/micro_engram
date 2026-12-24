@@ -6,7 +6,8 @@ wrappers, FSDP2 with the CUDA mixed-precision path, fused AdamW, NCCL. Tiny Gemm
      (phases lora -> engram -> both), the loss goes down, the adapter + engram are written
   2. LoRA moved in the LoRA phases only, the engram only once it trains
   3. resumed from a checkpoint in the middle (the engram-only phase), the run ends with the same
-     adapter and the same loss log as the uninterrupted run
+     adapter, trained table and new rows, and the same loss log, as the uninterrupted run
+The run also trains the whole table (embedding_lr) and the new rows (tokens_lr).
 Needs CUDA + bitsandbytes; runs in a minute on a small card (written on a Quadro P620).
 """
 import json
@@ -58,11 +59,16 @@ def main():
     root = tempfile.mkdtemp(prefix="me_lora_gpu_")
     try:
         model_dir, data = make_assets(root)
-        phases = [{"until_epoch": 0.5, "train": ["lora"]}, {"until_epoch": 0.75, "train": ["engram"]},
-                  {"until_epoch": 1.0, "train": ["lora", "engram"]}]
+        ids = list(range(20, 30))
+        tok_json = os.path.join(root, "tribe_tokens.json")
+        with open(tok_json, "w") as f:
+            json.dump({"tokens": [{"id": i} for i in ids]}, f)
+        phases = [{"until_epoch": 0.5, "train": ["lora", "tokens", "embeddings"]}, {"until_epoch": 0.75, "train": ["engram"]},
+                  {"until_epoch": 1.0, "train": ["lora", "engram", "tokens", "embeddings"]}]
         cfg = base_cfg(root, model_dir, data, os.path.join(root, "a"), load_in_4bit=True, adapter="qlora", lora_r=8,
                        lora_alpha=8, lora_lr=1e-2, peft_use_rslora=True, train_phases=phases,
-                       lr_scheduler="constant", save_steps=1, gradient_accumulation_steps=1,
+                       lr_scheduler="constant", save_steps=1, gradient_accumulation_steps=1, tokens_lr=5e-3,
+                       new_tokens=tok_json, embedding_lr=1e-3,
                        micro_engram_dtype=os.environ.get("ENGRAM_DTYPE") or None)
         t = run(cfg)
         bases = {type(w.base).__name__ for w in t.lora.values()}
@@ -75,7 +81,8 @@ def main():
         la = log(os.path.join(root, "a"))
         phase_seq = [x["phase"] for x in la]
         check(f"Trainer.train() ran {n} steps through the phases", len(la) == n
-              and phase_seq[0] == "lora" and phase_seq[-1] == "engram+lora" and "engram" in phase_seq, phase_seq)
+              and phase_seq[0] == "embeddings+lora+tokens" and phase_seq[-1] == "embeddings+engram+lora+tokens"
+              and "engram" in phase_seq, phase_seq)
         lo = [x["loss"] for x in la]
         check("loss goes down", sum(lo[-3:]) / 3 < sum(lo[:3]) / 3, lo)
         moved = {k: not torch.equal(v, t.lora_named[i][1].full_tensor().detach())
@@ -88,7 +95,8 @@ def main():
         eng_only = [x for x in la if x["phase"] == "engram"]
         check("engram-only steps log no LoRA LR; LoRA steps log no engram LR",
               all("lora_lr" not in x and "learning_rate" in x for x in eng_only)
-              and all("learning_rate" not in x and "lora_lr" in x for x in la if x["phase"] == "lora"))
+              and all("learning_rate" not in x and "lora_lr" in x and "embedding_lr" in x and "tokens_lr" in x
+                      for x in la if x["phase"] == "embeddings+lora+tokens"))
         del t
         torch.cuda.empty_cache()
 
@@ -101,9 +109,15 @@ def main():
         t2.train()
         b = adapter(b_dir)
         lb = log(b_dir)
+        from safetensors.torch import load_file
+
+        for extra in ("micro_engram_new_rows.safetensors", "micro_engram_base_params.rank0.safetensors"):
+            a.update({f"{extra}:{k}": v for k, v in load_file(os.path.join(root, "a", extra)).items()})
+            b.update({f"{extra}:{k}": v for k, v in load_file(os.path.join(b_dir, extra)).items()})
         diff = max(float((a[x].float() - b[x].float()).abs().max()) for x in a)
         scale = max(float(a[x].float().abs().max()) for x in a)
-        check(f"resume from checkpoint-{k} (engram-only phase): same final adapter as the uninterrupted run",
+        check(f"resume from checkpoint-{k} (engram-only phase): same final adapter, table and new rows as the "
+              "uninterrupted run",
               diff <= 1e-3 * scale, f"max diff {diff:.2e} (values up to {scale:.2e})")
         tail_a = [x["loss"] for x in la[k:]]
         tail_b = [x["loss"] for x in lb]

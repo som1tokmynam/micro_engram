@@ -67,6 +67,11 @@ class VocabShard:
     @torch.no_grad()
     def embed(self, ids):
         """[*ids.shape, d] embeddings (frozen, no autograd), scaled like Gemma4TextScaledWordEmbedding."""
+        return self.embed_grad(ids)
+
+    def embed_grad(self, ids):
+        """embed() with autograd: a trainable shard (requires_grad, _sparse_rows) gets the rows' gradients
+        (summed over every GPU's tokens, / world) on p.sparse_grad."""
         flat = ids.reshape(-1).to(self.weight.device)
         out = _RowLookup.apply(flat, ([0, self.V], [self.per], self.rank, self.world), self.weight)
         out = out.reshape(*ids.shape, self.d)

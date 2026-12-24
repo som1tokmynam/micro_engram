@@ -37,6 +37,8 @@ DENSE_FILE = "micro_engram_dense_optim.pt"
 LORA_DCP = "lora_dcp"                 # the adapter + its optimizer state, sharded (resume only)
 RNG_FILE = "rng_state.rank{}.pt"      # each GPU's CPU + CUDA generators (stochastic rounding, dropout)
 NEW_ROWS_FILE = "micro_engram_new_rows.safetensors"  # trained new-token rows (ids, rows): merge_lora.py patches them in
+BASE_PARAMS = "micro_engram_base_params.rank{}"      # the trained table, per GPU (+ .json): merge_lora.py replaces it
+VOCAB_OPTIM = "vocab_optim.rank{}.pt"                # its optimizer state (resume only)
 
 
 def _log0(msg):
@@ -95,6 +97,11 @@ class Trainer:
                                   chunk_tokens=cfg.loss_chunk_tokens)
 
         self._setup_new_tokens(tok_path)
+        if cfg.embedding_lr:  # the whole tied table trains: this GPU's rows become a parameter
+            self.vocab.weight = torch.nn.Parameter(self.vocab.weight, requires_grad=True)
+            self.vocab.weight._sparse_rows = True  # input-side gradients as touched rows (p.sparse_grad)
+            _log0(f"[micro_engram] embedding / tied head: every row trains ({self.vocab.rows:,} of {self.vocab.V:,} on "
+                  f"this GPU), bf16 + stochastic rounding, row-wise Adam, lr {cfg.embedding_lr}")
 
         # engrams
         canon = None
@@ -181,6 +188,14 @@ class Trainer:
             _log0(f"[micro_engram] optimizer: {cfg.optimizer} is not used; key/value/scales use AdamW")
         self.lora_named = L.lora_params(self.lora)  # after sharding: the DTensor parameters
         self.lora_params = [p for _, p in self.lora_named]
+        self.vocab_opt = None
+        if cfg.embedding_lr:
+            from ..optim import LazyAdamW as _LA
+
+            # lazy: rows with an all-zero gradient (the new rows, left to their own part) are not touched
+            self.vocab_opt = _LA([{"params": [self.vocab.weight], "lazy": True, "rowwise": True}], lr=a.embedding_lr,
+                                 betas=(a.adam_beta1, a.adam_beta2), eps=a.adam_epsilon, weight_decay=0.0,
+                                 stochastic_rounding=True)
         self.tok_opt = None
         if self.tok_rows is not None:
             self.tok_opt = torch.optim.AdamW([self.tok_rows], lr=a.tokens_lr, betas=(a.adam_beta1, a.adam_beta2),
@@ -218,8 +233,12 @@ class Trainer:
               f"lr {cfg.tokens_lr}: input and output side (tied head)")
 
     def _tokens_begin(self):
-        """Before a step's backward passes: the loss collects the head gradient of the new rows this GPU owns."""
-        if self.tokens_training:
+        """Before a step's backward passes: the loss collects the head gradient of this GPU's rows
+        (all of them when the table trains, else only the new rows it owns)."""
+        if self.emb_training:
+            self.vocab.dW = torch.zeros(self.vocab.rows, self.vocab.d, dtype=torch.float32, device=self.device)
+            self.vocab.dW_rows = None
+        elif self.tokens_training:
             self.vocab.dW = torch.zeros(len(self.tok_own_loc), self.vocab.d, dtype=torch.float32, device=self.device)
             self.vocab.dW_rows = self.tok_own_loc
 
@@ -229,10 +248,25 @@ class Trainer:
         loss scale is world / tokens)."""
         g = self.tok_rows.grad if self.tok_rows.grad is not None else torch.zeros_like(self.tok_rows)
         g = g.float().clone()
-        g[self.tok_own_pos] += self.vocab.dW
+        head = self.vocab.dW if self.vocab.dW_rows is not None else self.vocab.dW[self.tok_own_loc]
+        g[self.tok_own_pos] += head
         if self.world > 1:
             dist.all_reduce(g)
         return g / self.world
+
+    def _embeddings_grad(self):
+        """This GPU's table gradient: head side (its rows over every GPU's tokens, from the loss) +
+        input side (its rows' sparse gradients, already summed over GPUs), / world like every part.
+        The new rows are left to the tokens part (their own LR)."""
+        w = self.vocab.weight
+        G = self.vocab.dW.div_(self.world)
+        sg = getattr(w, "sparse_grad", None)
+        if sg is not None:
+            G.index_add_(0, sg[0], sg[1])
+            w.sparse_grad = None
+        if self.tok_rows is not None and self.tok_own_loc.numel():
+            G[self.tok_own_loc] = 0
+        return G
 
     def _write_new_rows(self):
         """The current fp32 rows into this GPU's bf16 shard (the head's logits and the embedding read it)."""
@@ -287,7 +321,7 @@ class Trainer:
         if cfg.lr_scheduler == "constant":
             warm = 0
         self.warmup = warm
-        self.phased = bool(self.lora or cfg.train_phases or self.tok_rows is not None)
+        self.phased = bool(self.lora or cfg.train_phases or self.tok_rows is not None or cfg.embedding_lr)
         if self.phased:  # per part: warmup from its first step, epoch decay counted from its first epoch
             self.epoch_of = EpochOfStep(self.plan)
             _log0(f"[micro_engram] LR per part: warmup {warm} steps from the part's first step, then "
@@ -317,6 +351,8 @@ class Trainer:
             return cfg.lora_lr_epoch_decay
         if part == "tokens" and cfg.tokens_lr_epoch_decay is not None:
             return cfg.tokens_lr_epoch_decay
+        if part == "embeddings" and cfg.embedding_lr_epoch_decay is not None:
+            return cfg.embedding_lr_epoch_decay
         return cfg.micro_engram_lr_epoch_decay or 1.0
 
     def _part_factor(self, part, step):
@@ -392,12 +428,13 @@ class Trainer:
             ids, pos, labels = (t.reshape(1, -1) for t in (ids, pos, labels))
         # an engram that has not trained yet is a no-op: skip it (no ids -> its hook returns the layer's output)
         self.ctx["ids"], self.ctx["pos"] = (ids, pos) if self.engram_on else (None, None)
-        emb = self.vocab.embed(ids)
+        emb = self.vocab.embed_grad(ids) if self.emb_training else self.vocab.embed(ids)
         if self.tokens_training:
             # Every GPU must run the same backward (FSDP gathers each layer's weights in it): the
             # input always needs a gradient while the rows train, whether or not this GPU's
             # micro-batch holds a new token (a GPU skipping the layers' backward would hang the others)
-            emb = emb.detach().requires_grad_(True)
+            if not emb.requires_grad:
+                emb = emb.detach().requires_grad_(True)
             # the new tokens' input rows from the fp32 parameter (same values as the shard, with autograd)
             m = self.tok_map[ids]
             sel = m >= 0
@@ -411,7 +448,8 @@ class Trainer:
             with torch.no_grad():
                 kw["per_layer_inputs"] = self.text.get_per_layer_inputs(ids)
         off = self.offload.context() if self.offload else _null()
-        prefix = self.cfg.no_grad_prefix and self.engram_training and not self.lora_training and not self.tokens_training
+        prefix = (self.cfg.no_grad_prefix and self.engram_training and not self.lora_training
+                  and not self.tokens_training and not self.emb_training)
         with off, M.grad_from_layer(self.text, self.first_trained, prefix):
             out = self.text(inputs_embeds=emb, position_ids=pos, attention_mask=None, use_cache=False, **kw)
         h = out.last_hidden_state.reshape(-1, out.last_hidden_state.shape[-1])
@@ -429,6 +467,7 @@ class Trainer:
             self.part_start.setdefault(part, self.global_step)
         self.lora_training = "lora" in active and bool(self.lora)
         self.tokens_training = "tokens" in active and self.tok_rows is not None
+        self.emb_training = "embeddings" in active and self.vocab_opt is not None
         self.engram_training = "engram" in active
         L.set_trainable(self.lora, self.lora_training)
         for p in self.engram_train_params:
@@ -437,7 +476,7 @@ class Trainer:
         return active
 
     # defaults for code that calls forward_loss without a step (tests)
-    lora_training, engram_training, engram_on, tokens_training = False, True, True, False
+    lora_training, engram_training, engram_on, tokens_training, emb_training = False, True, True, False, False
 
     def train_step(self, micro):
         """One optimizer step over the gradient_accumulation_steps micro-batches."""
@@ -492,8 +531,31 @@ class Trainer:
             out.update({"lora_grad_norm": float(norm), "lora_lr": lora_lr})
         if self.lora_opt is not None:
             self.lora_opt.zero_grad(set_to_none=True)
+        if self.emb_training:
+            tok_g = self._tokens_grad() if self.tokens_training else None  # reads the head gradient first
+            G = self._embeddings_grad()
+            n2 = G.pow(2).sum()
+            if self.world > 1:
+                dist.all_reduce(n2)
+            enorm = float(n2.sqrt())
+            mx = self.cfg.max_grad_norm
+            if mx and enorm > mx:
+                G.mul_(mx / (enorm + 1e-6))
+            # fp32 gradient for the bf16 rows: handed over as (rows, values), LazyAdamW's sparse form
+            self.vocab.weight.sparse_grad = (torch.arange(G.shape[0], device=G.device), G)
+            elr = self.cfg.embedding_lr * self._part_factor("embeddings", self.global_step)
+            for gr in self.vocab_opt.param_groups:
+                gr["lr"] = elr
+            self.vocab_opt.step()
+            self.vocab.weight.sparse_grad = None
+            del G
+            out.update({"embedding_grad_norm": enorm, "embedding_lr": elr})
+            if self.tok_rows is not None:
+                self._write_new_rows()  # the table step must not move them: their part sets them
+        else:
+            tok_g = None
         if self.tokens_training:
-            self.tok_rows.grad = self._tokens_grad()
+            self.tok_rows.grad = tok_g if tok_g is not None else self._tokens_grad()
             tnorm = torch.nn.utils.clip_grad_norm_([self.tok_rows], self.cfg.max_grad_norm or float("inf"))
             tlr = self.cfg.tokens_lr * self._part_factor("tokens", self.global_step)
             for gr in self.tok_opt.param_groups:
@@ -588,6 +650,8 @@ class Trainer:
             self.rows.save(os.path.join(cfg.output_dir, ROWS_DIR))
         if self.tok_rows is not None and self.rank == 0:
             self._save_new_rows(cfg.output_dir)
+        if self.vocab_opt is not None:
+            self._save_table(cfg.output_dir)
         if self.lora:
             L.save_adapter(self.lora, cfg.output_dir, self.text_prefix, cfg, self.rank)
             _log0(f"[micro_engram] LoRA adapter (PEFT format): {cfg.output_dir}/{L.ADAPTER_WEIGHTS}; merge it "
@@ -693,6 +757,9 @@ class Trainer:
         os.makedirs(folder, exist_ok=True)
         if self.tok_rows is not None and self.rank == 0:
             self._save_new_rows(folder)
+        if self.vocab_opt is not None:
+            self._save_table(folder)
+            torch.save(self.vocab_opt.state_dict(), os.path.join(folder, VOCAB_OPTIM.format(self.rank)))
         torch.save({"cpu": torch.get_rng_state(),
                     "cuda": torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None},
                    os.path.join(folder, RNG_FILE.format(self.rank)))
@@ -713,7 +780,8 @@ class Trainer:
             if keep is not None:
                 d = keep_checkpoint(folder, cfg.output_dir, keep, self.global_step,
                                     RESUME_ONLY + (ROWS_OPTIM_DIR, DENSE_FILE, LORA_DCP)
-                                    + tuple(RNG_FILE.format(r) for r in range(self.world)))
+                                    + tuple(RNG_FILE.format(r) for r in range(self.world))
+                                    + tuple(VOCAB_OPTIM.format(r) for r in range(self.world)))
                 _log0(f"[micro_engram] kept for good (no optimizer state): {d}")
             self._rotate()
         dist.barrier()
@@ -755,6 +823,13 @@ class Trainer:
         self.dense_opt.load_state_dict(blob["dense_optimizer"])
         if self.lora:
             self._lora_dcp("load", os.path.join(ckpt, LORA_DCP))
+        if self.vocab_opt is not None:
+            if not os.path.isfile(os.path.join(ckpt, BASE_PARAMS.format(self.rank) + ".json")):
+                raise ValueError(f"{ckpt} has no trained table: it was trained without embedding_lr")
+            self._load_table(ckpt)
+            vo = os.path.join(ckpt, VOCAB_OPTIM.format(self.rank))
+            if os.path.isfile(vo):
+                self.vocab_opt.load_state_dict(torch.load(vo, map_location=self.device, weights_only=False))
         if self.tok_rows is not None:
             if not os.path.isfile(os.path.join(ckpt, NEW_ROWS_FILE)):
                 raise ValueError(f"{ckpt} has no {NEW_ROWS_FILE}: it was trained without tokens_lr")
@@ -783,6 +858,33 @@ class Trainer:
                   f"{st['total_steps']}); the LR schedule follows the new count")
         _log0(f"[micro_engram] resumed from {ckpt}: step {self.global_step}, epoch {self.epoch} "
               f"(+{self.step_in_epoch} steps), {n} tables" + ("" if opt else ", NO table optimizer state"))
+
+    def _save_table(self, folder):
+        """This GPU's rows of the trained table in merge_lora.py's trained-base-params format (one file
+        per GPU, its first row in the .json): the merge replaces the whole tensor (tied head included)."""
+        from safetensors.torch import save_file
+
+        os.makedirs(folder, exist_ok=True)
+        name = f"{self.text_prefix}embed_tokens.weight"
+        base = os.path.join(folder, BASE_PARAMS.format(self.rank))
+        save_file({name: self.vocab.weight.detach().contiguous().cpu()}, base + ".safetensors", metadata={"format": "pt"})
+        with open(base + ".json", "w") as f:
+            json.dump({"world": self.world, "params": {name: {"start": self.vocab.start,
+                                                              "global_shape": [self.vocab.V, self.vocab.d]}},
+                       "trained_by": "micro_engram.train"}, f)
+
+    def _load_table(self, folder):
+        from safetensors.torch import load_file
+
+        base = os.path.join(folder, BASE_PARAMS.format(self.rank))
+        with open(base + ".json") as f:
+            info = json.load(f)
+        if int(info["world"]) != self.world:
+            raise ValueError(f"{folder}: the table was saved by {info['world']} GPUs, this run has {self.world}: "
+                             "resume with the same GPU count")
+        t = next(iter(load_file(base + ".safetensors").values()))
+        with torch.no_grad():
+            self.vocab.weight.copy_(t.to(self.vocab.weight.device, self.vocab.weight.dtype))
 
     def _save_new_rows(self, folder):
         from safetensors.torch import save_file
