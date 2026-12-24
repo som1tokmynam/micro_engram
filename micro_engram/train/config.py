@@ -277,6 +277,8 @@ def load_config(path_or_dict):
             f"remove {', '.join(lora)}: micro_engram.train loads a 4-bit base directly (load_in_4bit: true), "
             "with no placeholder LoRA (no unfrozen_parameters needed); a real LoRA is adapter: lora + lora_r / "
             "lora_alpha / lora_lr")
+    if raw.get("qlora_port_lr_epoch_decay") is not None and raw.get("lora_lr_epoch_decay") is None:
+        raw["lora_lr_epoch_decay"] = raw["qlora_port_lr_epoch_decay"]  # the plugin's name for the LoRA's decay
     port = sorted(k for k in raw if k.startswith(PORT_PREFIX))
     if (raw.get("qlora_port_train_embeddings") or raw.get("qlora_port_train_lm_head")) and not raw.get("embedding_lr"):
         raise ValueError("qlora_port_train_embeddings / _lm_head: in micro_engram.train the tied embedding / head "
