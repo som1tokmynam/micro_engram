@@ -217,7 +217,8 @@ class Trainer:
                                               eps=a.adam_epsilon, weight_decay=a.weight_decay, fused=on_gpu)
             if a.lr_groups:
                 _log0("[micro_engram] LoRA LR groups: " + ", ".join(
-                    f"{g['name']} {g['base_lr']} ({sum(p.numel() for p in g['params']) / 1e6:.1f}M on this GPU)"
+                    f"{g['name']} {g['base_lr']} ({sum(_local_numel(p) for p in g['params']) / 1e6:.1f}M on this GPU, "
+                    f"{sum(p.numel() for p in g['params']) / 1e6:.1f}M in all)"
                     for g in pg))
 
         self.total_steps = self._count_steps()
@@ -399,7 +400,8 @@ class Trainer:
         n_dense = sum(p.numel() for p in self.dense)
         n_rows = sum(p.numel() for p in self.rows.params() if p.requires_grad)
         lora_ids = {id(p) for p in self.lora_params}
-        n_lora = sum(p.numel() for p in self.lora_params)
+        n_lora = sum(_local_numel(p) for p in self.lora_params)
+        n_lora_all = sum(p.numel() for p in self.lora_params)
         n_base_train = sum(p.numel() for p in self.text.parameters() if p.requires_grad and id(p) not in lora_ids) - n_dense
         n_4bit = sum(1 for m in self.text.modules() if type(m).__name__ == "Linear4bit")
         parts = []
@@ -409,8 +411,8 @@ class Trainer:
                          f"{sum(p.numel() for p in s.engram.parameters()) / 1e6:.1f}M dense")
         if self.lora:
             _log0(f"[micro_engram] LoRA: {len(self.lora)} projections, r {self.cfg.lora_r}, alpha {self.cfg.lora_alpha}"
-                  f"{' (rsLoRA)' if self.cfg.peft_use_rslora else ''}, {n_lora / 1e6:.1f}M params on this GPU "
-                  f"(fp32, sharded), lr {self.cfg.lora_lr}")
+                  f"{' (rsLoRA)' if self.cfg.peft_use_rslora else ''}, {n_lora_all / 1e6:.1f}M params, "
+                  f"{n_lora / 1e6:.1f}M on this GPU (fp32, sharded), lr {self.cfg.lora_lr}")
         _log0(f"[micro_engram] trainable: {'LoRA + engram' if self.lora else 'engram only'} ("
               f"{n_rows / 1e6:.1f}M table params on this GPU + "
               f"{n_dense / 1e6:.1f}M dense); base: frozen{', ' + str(n_4bit) + ' NF4 layers' if n_4bit else ''}; "
@@ -946,6 +948,11 @@ class Trainer:
             bad = [k for k in res.missing_keys if k not in tables_missing and k != "mults"] + list(res.unexpected_keys)
             if bad:
                 raise ValueError(f"[micro_engram] resume: engram at layer {s.layer} does not match {folder}: {bad[:10]}")
+
+
+def _local_numel(p):
+    """Elements this GPU holds (a sharded DTensor's numel() is the whole tensor's)."""
+    return p.to_local().numel() if hasattr(p, "to_local") else p.numel()
 
 
 class _null:
