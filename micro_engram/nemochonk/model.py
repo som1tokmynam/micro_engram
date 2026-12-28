@@ -253,6 +253,7 @@ class RoutedExperts(nn.Module):
         self.lora_A1 = self.lora_B1 = self.lora_A2 = self.lora_B2 = None
         self.lora_scale = 0.0
         self.lora_r = 0
+        self.merge_aware = False  # the packed weights already hold MXFP4(W + LoRA) (ShardedNemoChonk.enable_merge_aware)
 
     def add_lora(self, r: int, alpha: float, rslora: bool = False):
         E, Hx, L2 = self.w1_packed.shape
@@ -273,13 +274,15 @@ class RoutedExperts(nn.Module):
         return self.lora_A1 is not None
 
     def lora_tensors(self):
-        return (self.lora_A1, self.lora_B1, self.lora_A2, self.lora_B2, self.lora_scale) if self.has_lora() else None
+        return (self.lora_A1, self.lora_B1, self.lora_A2, self.lora_B2, self.lora_scale,
+                self.merge_aware) if self.has_lora() else None
 
     def forward(self, x, ids, weights):
         """x [T, L], ids [T, k], weights [T, k] fp32 -> [T, L]."""
         if self.ep is not None:
             from .experts import routed_experts_ep
             return routed_experts_ep(self, x, ids, weights)
+        lora = self.has_lora() and not self.merge_aware
         T, k = ids.shape
         flat = ids.flatten()
         order = torch.argsort(flat, stable=True)
@@ -295,11 +298,11 @@ class RoutedExperts(nn.Module):
             tok = sel // k
             xe = x[tok]
             pre = mxfp4_linear(xe, self.w1_packed[e], self.w1_scale[e])
-            if self.has_lora():
+            if lora:
                 pre = pre + lora_delta(xe, self.lora_A1[e], self.lora_B1[e], self.lora_scale)
             h = clamped_relu2(pre, self.clamp)
             y = mxfp4_linear(h, self.w2_packed[e], self.w2_scale[e])
-            if self.has_lora():
+            if lora:
                 y = y + lora_delta(h, self.lora_A2[e], self.lora_B2[e], self.lora_scale)
             out = out.index_add(0, tok, y.float() * wflat[sel, None])
         return out.to(x.dtype)

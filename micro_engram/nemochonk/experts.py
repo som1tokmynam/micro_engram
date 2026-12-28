@@ -79,20 +79,46 @@ def _tile_groups(counts, chunk, tile_rows, device):
         yield experts, cap, idx[0], idx[1], idx[2]
 
 
+class _SteLora(torch.autograd.Function):
+    """Merge-aware experts: y = x W^T with W = MXFP4(W0 + s B A) already in the packed weights. Passing the
+    gradient straight through the rounding gives dL/dW = g^T x, so dL/dB = s g^T (x A^T) and
+    dL/dA = s (g B)^T x: the ordinary LoRA's gradient, with no dense [H, L] gradient in between.
+    y goes through unchanged; x gets nothing here (its gradient is W's matmul's)."""
+
+    @staticmethod
+    def forward(ctx, y, x, A, B, scale):
+        ctx.save_for_backward(x, A, B)
+        ctx.scale = scale
+        return y.view_as(y)
+
+    @staticmethod
+    def backward(ctx, g):
+        x, A, B = ctx.saved_tensors
+        A_, B_ = A.to(x.dtype), B.to(x.dtype)
+        gB = torch.matmul(g.transpose(-1, -2), torch.matmul(x, A_.transpose(-1, -2))) * ctx.scale
+        gA = torch.matmul(torch.matmul(g, B_).transpose(-1, -2), x) * ctx.scale
+        return g, None, gA.to(A.dtype), gB.to(B.dtype), None
+
+
 def _chunk_forward(rows_x, slot, within, cap, W1, W2, clamp, lora=None):
-    """lora: (A1 [G, r, L], B1 [G, H, r], A2 [G, r, H], B2 [G, L, r], scale) of the group's tiles' experts."""
+    """lora: (A1 [G, r, L], B1 [G, H, r], A2 [G, r, H], B2 [G, L, r], scale, merge_aware) of the group's
+    tiles' experts. merge_aware: W1 / W2 already contain it, it only collects its gradients."""
     from .model import clamped_relu2, lora_delta
 
     G = W1.shape[0]
     Xp = rows_x.new_zeros(G, cap, rows_x.shape[1])
     Xp[slot, within] = rows_x
     pre = torch.bmm(Xp, W1.transpose(1, 2))
-    if lora is not None:
+    if lora is not None and lora[5]:
+        pre = _SteLora.apply(pre, Xp, lora[0], lora[1], lora[4])
+    elif lora is not None:
         pre = pre + lora_delta(Xp, lora[0], lora[1], lora[4])
     h = clamped_relu2(pre, clamp)
     del pre
     y = torch.bmm(h, W2.transpose(1, 2))
-    if lora is not None:
+    if lora is not None and lora[5]:
+        y = _SteLora.apply(y, h, lora[2], lora[3], lora[4])
+    elif lora is not None:
         y = y + lora_delta(h, lora[2], lora[3], lora[4])
     return Xp, y
 
@@ -101,7 +127,7 @@ def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS, lora
     """Rows x [n, L] for local experts eid [n] (0 .. E_local-1), w = (w1_packed, w1_scale, w2_packed,
     w2_scale) of the local experts. Returns y [n, L]; with grad_y, returns (dL/dx [n, L], y [n, L])
     (recomputing each group under autograd: the same ops as the forward). lora: the local experts'
-    (lora_A1, lora_B1, lora_A2, lora_B2, scale); with grad_y their gradients are ADDED to their .grad
+    (lora_A1, lora_B1, lora_A2, lora_B2, scale, merge_aware); with grad_y their gradients are ADDED to their .grad
     (index_add over the tiles' experts: a hot expert's tiles all land on its own row)."""
     w1p, w1s, w2p, w2s = w[:4]
     E = w1p.shape[0]
@@ -124,7 +150,7 @@ def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS, lora
         if grad_y is None:
             with torch.no_grad():
                 _, Y = _chunk_forward(xs[rows], slot, within, cap, W1, W2, clamp,
-                                      None if lg is None else (*lg, lora[4]))
+                                      None if lg is None else (*lg, *lora[4:]))
             res[rows] = Y[slot, within]
         else:
             with torch.enable_grad():
@@ -132,7 +158,7 @@ def expert_mlp(x, eid, w, clamp, chunk=8, grad_y=None, tile_rows=TILE_ROWS, lora
                 if lg is not None:
                     lg = [t.requires_grad_(True) for t in lg]
                 _, Y = _chunk_forward(rx, slot, within, cap, W1, W2, clamp,
-                                      None if lg is None else (*lg, lora[4]))
+                                      None if lg is None else (*lg, *lora[4:]))
                 gY = torch.zeros_like(Y)
                 gY[slot, within] = gs[rows]
                 grads = torch.autograd.grad(Y, [rx] + (lg or []), gY)

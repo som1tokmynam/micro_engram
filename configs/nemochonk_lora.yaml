@@ -11,6 +11,7 @@ lora_groups: [attn, gdp, gdp_gates, shared_experts, dense_mlp, latent]
 lora_r: 16
 lora_alpha: 32
 lora_dropout: 0.0
+# expert_merge_aware: true             # with the experts group: train them as merged into MXFP4 (docs: "Merge-aware experts")
 
 datasets:
   - path: /path/to/train.jsonl          # {"messages": [{"role": ..., "content": ...}, ...]}

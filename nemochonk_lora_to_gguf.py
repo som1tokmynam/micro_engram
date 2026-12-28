@@ -52,6 +52,9 @@ def main():
     ac = json.load(open(adapter / "adapter_config.json"))
     if ac.get("format") != "micro_engram.nemochonk.lora":
         raise SystemExit(f"{adapter}: not a micro_engram.nemochonk adapter")
+    if ac.get("expert_merge_aware"):
+        raise SystemExit(f"{adapter}: trained with expert_merge_aware, so its experts only match when merged and rounded "
+                         "to MXFP4 (llama.cpp's --lora adds them unrounded). Use merge_lora.py, then convert_hf_to_gguf.py.")
     rs = ac.get("rslora", False)
     trunk_scale = ac["alpha"] / (math.sqrt(ac["r"]) if rs else ac["r"])
     expert_scale = (ac["expert_alpha"] / (math.sqrt(ac["expert_r"]) if rs else ac["expert_r"])

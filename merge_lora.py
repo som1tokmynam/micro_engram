@@ -13,6 +13,9 @@
 #   - NemoChonk (Mistral 5 preview) adapters from micro_engram.nemochonk.train: detected from
 #     adapter_config.json ("format": "micro_engram.nemochonk.lora") and merged here, streaming
 #     (self-contained: no other file needed), into a Mistral-format folder for llama.cpp
+#   - new-token rows trained by micro_engram.train (tokens_lr): micro_engram_new_rows.safetensors
+#     (ids + fp32 rows) next to the adapter; those rows of embed_tokens are replaced (Gemma's head is
+#     tied to it, so the output side comes along). Same lookup as below (lora_path / --base-params).
 #   - base params trained next to the LoRA by the micro_engram Axolotl plugin
 #     (qlora_port_train_embeddings / qlora_port_train_value_res_lambda): the
 #     micro_engram_base_params.rank*.{safetensors,json} files REPLACE those base tensors.
@@ -73,7 +76,7 @@ parser.add_argument('--expert-rounding', choices=('nearest', 'stochastic', 'none
                     help='NemoChonk expert LoRA: how W + BA is written. nearest / stochastic: back to MXFP4 on the '
                          'original block scales (nearest erases updates under half a grid step; stochastic keeps them '
                          'on average, noisy). none: bf16 experts, unrounded -- for a Q8_0 GGUF (needs the llama.cpp '
-                         'converter patch llama_cpp/nemochonk_bf16_experts.patch; ~180 GB of experts on disk).')
+                         'converter patch llama_cpp/nemochonk_bf16_experts.patch, which writes them as Q8_0; ~180 GB of experts on disk).')
 parser.add_argument('--seed', type=int, default=0, help='Seed of --expert-rounding stochastic.')
 args = parser.parse_args()
 
@@ -178,6 +181,11 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
         ac = json.load(f)
     with open(base / 'params.json') as f:
         params = json.load(f)
+    merge_aware = bool(ac.get('expert_merge_aware'))
+    if merge_aware and (expert_rounding != 'nearest' or extra_scale != 1.0):
+        raise SystemExit("This adapter was trained with expert_merge_aware: its experts are MXFP4(W + LoRA), rounded to "
+                         "nearest at scale 1. Any other --expert-rounding or --scale gives a model that was never "
+                         "trained: merge it without those options.")
     r, alpha = ac['r'], ac['alpha']
     scale = (alpha / math.sqrt(r) if ac.get('rslora') else alpha / r) * extra_scale
     log.info(f"NemoChonk LoRA: r={r}, alpha={alpha}{' (rsLoRA)' if ac.get('rslora') else ''}, groups "
@@ -284,11 +292,12 @@ def merge_nemochonk(base: Path, adapter: Path, out: Path, extra_scale: float = 1
         if expert_rounding == 'none':
             log.info(f"NemoChonk experts: {exp_done} expert matrices merged and written as bf16 (unrounded; "
                      f"{100 * exp_changed / max(1, exp_vals):.3f}% of values differ from the base). Convert with the "
-                     f"patched llama.cpp converter (llama_cpp/nemochonk_bf16_experts.patch), --outtype q8_0")
+                     f"patched llama.cpp converter (llama_cpp/nemochonk_bf16_experts.patch): experts Q8_0, the rest --outtype (bf16)")
         else:
             log.info(f"NemoChonk experts: {exp_done} expert matrices merged; {100 * exp_changed / max(1, exp_vals):.3f}% of "
                      f"their values changed after rounding to MXFP4 ({expert_rounding})"
-                     + ("  <- most of the expert LoRA was rounded away: consider --expert-rounding none + Q8_0"
+                     + ("  (merge-aware training: exactly the experts it was trained on)" if merge_aware else
+                        "  <- most of the expert LoRA was rounded away: consider --expert-rounding none + Q8_0"
                         if exp_changed < 0.05 * exp_vals else ""))
     log.info(f"NemoChonk: {len(done)} LoRA targets merged, {len(weight_map)} tensors written")
 
@@ -417,8 +426,15 @@ def load_trained_base_params(folder: Path) -> dict:
 
 
 trained_base = {}
+new_rows = None  # (ids, rows, tensor name) from micro_engram.train's tokens_lr
 if not args.no_base_params:
     bp_dir = Path(args.base_params) if args.base_params else lora_path
+    nr_file = bp_dir / 'micro_engram_new_rows.safetensors'
+    if nr_file.exists():
+        with safetensors.safe_open(str(nr_file), framework='pt', device='cpu') as _f:
+            _meta = _f.metadata() or {}
+            new_rows = (_f.get_tensor('ids').long(), _f.get_tensor('rows').float(), _meta.get('tensor', ''))
+        log.info(f"New-token rows: {new_rows[0].numel()} rows of {new_rows[2] or 'embed_tokens.weight'} from {nr_file}")
     trained_base = load_trained_base_params(bp_dir)
     if trained_base:
         log.info(f"Trained base params: {len(trained_base)} tensors from {bp_dir} "
@@ -616,8 +632,17 @@ with safetensors.safe_open(shards[0], framework='pt', device='cpu') as _f:
 log.debug(f"Sample base model keys : {_sample_base}")
 log.debug(f"Sample LoRA canonicals : {sorted(complete_pairs)[:3]}")
 
+def is_new_rows_target(base_key: str) -> bool:
+    if new_rows is None:
+        return False
+    name = new_rows[2]
+    return base_key == name or (base_key.endswith('embed_tokens.weight') and 'per_layer' not in base_key
+                                and (not name or name.endswith('embed_tokens.weight')))
+
+
 matched_canonicals = set()
 matched_trained = set()
+matched_new_rows = []
 for shard in shards:
     with safetensors.safe_open(shard, framework='pt', device='cpu') as f:
         for base_key in f.keys():
@@ -625,6 +650,12 @@ for shard in shards:
             _, _, canonical, _ = find_lora_for_base_key(base_key, tuple(tensor.shape))
             if canonical:
                 matched_canonicals.add(canonical)
+            if is_new_rows_target(base_key):
+                if tensor.dim() != 2 or int(new_rows[0].max()) >= tensor.shape[0] or new_rows[1].shape[1] != tensor.shape[1]:
+                    log.error(f"New-token rows {tuple(new_rows[1].shape)} (ids up to {int(new_rows[0].max())}) "
+                              f"don't fit {base_key} {tuple(tensor.shape)}.")
+                    exit(1)
+                matched_new_rows.append(base_key)
             tname, trained = find_trained_base(base_key)
             if tname is not None:
                 if trained.numel() != tensor.numel():
@@ -632,6 +663,9 @@ for shard in shards:
                     exit(1)
                 matched_trained.add(tname)
 
+if new_rows is not None and len(matched_new_rows) != 1:
+    log.error(f"New-token rows: expected one embed_tokens tensor in the base, found {matched_new_rows}.")
+    exit(1)
 if trained_base:
     missing = set(trained_base) - matched_trained
     if missing:  # before writing anything
@@ -683,6 +717,9 @@ for shard in pbar:
             if tname is not None:  # trained next to the LoRA: replaces the base value
                 tensor = trained.to(device=tensor.device, dtype=tensor.dtype).reshape(tensor.shape)
                 replaced_trained += 1
+            if is_new_rows_target(base_key):  # the trained new-token rows (tied head included)
+                tensor = tensor.clone()
+                tensor[new_rows[0].to(tensor.device)] = new_rows[1].to(device=tensor.device, dtype=tensor.dtype)
             lora_A, lora_B, canonical, is_moe = find_lora_for_base_key(base_key, tuple(tensor.shape))
 
             if lora_A is not None:
@@ -709,6 +746,8 @@ log.info(f"  Total:                   {total_merged}")
 log.info(f"  LoRA coverage:           {len(matched_canonicals)}/{len(complete_pairs)} targets")
 if trained_base:
     log.info(f"  Trained base params:     {replaced_trained}/{len(trained_base)} replaced")
+if new_rows is not None:
+    log.info(f"  New-token rows:          {new_rows[0].numel()} rows of {matched_new_rows[0]}")
 
 
 # -- Copy tokenizer ----------------------------

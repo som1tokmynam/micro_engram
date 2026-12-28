@@ -62,6 +62,17 @@ class LazyAdamW(torch.optim.Optimizer):
         else:
             state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
 
+    def load_state_dict(self, state_dict):
+        """As torch's, but every state tensor keeps the dtype it was saved with: torch casts floating
+        state to the parameter's dtype, which turned the fp32 row-wise second moment of a bf16 table
+        into bf16 on resume (the ratchet the module doc describes)."""
+        super().load_state_dict(state_dict)
+        for g_saved, g in zip(state_dict["param_groups"], self.param_groups):
+            for idx, p in zip(g_saved["params"], g["params"]):
+                for k, v in (state_dict["state"].get(idx) or {}).items():
+                    if k != "step" and torch.is_tensor(v) and v.is_floating_point():
+                        self.state[p][k] = v.to(device=p.device)
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = None

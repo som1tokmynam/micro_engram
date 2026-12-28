@@ -210,10 +210,28 @@ changed** -- MXFP4's grid erased nearly all of the expert training. llama.cpp's 
 through as raw MXFP4 (conversion/nemochonk.py), so --outtype q8_0 alone never touches them. Path that keeps it:
 1. `merge_lora.py ... --expert-rounding none`: experts written bf16 = dequant(W) + scale B A (~180 GB on disk);
 2. llama.cpp with `llama_cpp/nemochonk_bf16_experts.patch` (conversion/nemochonk.py: experts without
-   weight_scale are stacked and quantized per --outtype instead of passed through as MXFP4);
-3. `convert_hf_to_gguf.py <merged> --mistral-format --outtype q8_0` -> Q8_0 experts (~95 GB) + Q8_0 trunk.
+   weight_scale are stacked and written as Q8_0 whatever --outtype says, instead of passed through as MXFP4);
+3. `convert_hf_to_gguf.py <merged> --mistral-format --outtype bf16` -> Q8_0 experts (~96 GB) + bf16 rest: the
+   owner's base for release (2026-12-23); smaller quants from it need `llama-quantize --allow-requantize`.
 Tested on the tiny model end to end: Q8_0 experts carry W + scale B A within 4% of the update (Q8_0's own
 rounding); the MXFP4 nearest path lost 61% there. (Owner prefers vLLM W8A16 INT8 Marlin long-term: same idea.)
+
+### Merge-aware experts: `expert_merge_aware: true` (2026-12-23)
+
+The idea of Axolotl's `nvfp4_merge_aware` (docs.axolotl.ai/docs/nvfp4_lora.html; theirs is NVFP4 + SonicMoE only):
+the forward runs on MXFP4(W + scale B A), W's block scales, nearest; the gradient passes straight through the
+rounding, so updates under half a grid step add up in A/B until values flip. The merge is then exactly the trained
+model: a stock MXFP4 GGUF, half the size of Q8_0 experts, no converter patch.
+- The weights only change once per optimizer step, so `requant_experts()` rewrites each GPU's packed experts in place
+  from W's codes in CPU RAM (~45 GB over the ranks). Same GPU memory and forward as before; estimated 6-7 s per step
+  on the 3090s (scaled from a P620, not measured there): logged as `expert_requant_s`.
+- `expert_changed_pct` (log / wandb) = share of expert values that differ from the release: the number to watch.
+- Merge with merge_lora.py's defaults. It refuses --expert-rounding none/stochastic and --scale for these adapters,
+  and nemochonk_lora_to_gguf.py refuses them (unrounded experts were never trained).
+- Can be switched on when resuming an ordinary run, but its expert LoRA mostly rounds away at that moment.
+- Tested on the tiny model on CPU only (`test_nemochonk_train.py merge_aware merge_aware_train`): brute-force
+  comparison of loss and gradients, resume, merged file == trainer memory. Open question: whether r=16 at the
+  owner's LR moves enough values on the real model.
 
 ### Serving option without forking llama.cpp: runtime LoRA (2026-12-21, owner's choice to test)
 

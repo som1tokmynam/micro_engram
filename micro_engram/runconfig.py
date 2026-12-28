@@ -100,11 +100,12 @@ def check_canon(canon, vocab_size):
     return canon
 
 
-def epoch_step_scheduler(optimizer, num_training_steps, warmup_steps, epochs, factor, per_epoch=None):
+def epoch_step_scheduler(optimizer, num_training_steps, warmup_steps, epochs, factor, per_epoch=None, epoch_of=None):
     """Linear warmup from 0 (like Axolotl's schedulers), then factor ** epoch.
 
     `per_epoch`: the data's real steps per epoch (right with any max_steps); without it, epoch
     boundaries come from the step count: num_training_steps / epochs steps each.
+    `epoch_of`: step -> epoch (train.data.EpochOfStep), right also after resuming on another dataset.
     Resuming restores the step, so the LR picks up where it was.
     """
     from torch.optim.lr_scheduler import LambdaLR
@@ -114,7 +115,7 @@ def epoch_step_scheduler(optimizer, num_training_steps, warmup_steps, epochs, fa
     def lr_lambda(step):
         if warmup_steps and step < warmup_steps:
             return step / warmup_steps
-        return factor ** (step // per_epoch)
+        return factor ** (epoch_of(step) if epoch_of else step // per_epoch)
 
     drops = list(range(per_epoch, num_training_steps, per_epoch))
     LOG.warning(f"[micro_engram] LR schedule: warmup {warmup_steps} steps, then x{factor} at the start of each "
@@ -246,8 +247,9 @@ def build_slot(spec, init_from, frozen, model, text_cfg, canon, dtype=None, shar
         from .rows import dist_rank_world
 
         rank, world = dist_rank_world()
-        dev = (torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0))) if torch.cuda.is_available()
-               else torch.device("cpu"))
+        # on the trainer's device: MICRO_ENGRAM_CPU=1 runs on CPU even where a GPU exists (train.loop.setup_dist)
+        on_gpu = torch.cuda.is_available() and os.environ.get("MICRO_ENGRAM_CPU") != "1"
+        dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0))) if on_gpu else torch.device("cpu")
         _, layer_dtype = layer_device_dtype(find_text_layers(model)[1][spec["layer"]])
         # Before attach_engram: that moves the engram to its layer's device, which is meta on
         # ranks > 0 with cpu_ram_efficient_loading (rank 0's state dict is broadcast later, but
