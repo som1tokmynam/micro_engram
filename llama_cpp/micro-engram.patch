@@ -1,5 +1,5 @@
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c48741..6b8a9865b 100644
+index 1638cd8..95f3a58 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -36,6 +36,7 @@ set(LLAMA_CORE_SOURCES
@@ -11,10 +11,10 @@ index 426c48741..6b8a9865b 100644
      llama-quant.cpp
      llama-sampler.cpp
 diff --git a/src/llama-hparams.h b/src/llama-hparams.h
-index bc93fe591..df30aeb75 100644
+index fcaef3f..4c88a47 100644
 --- a/src/llama-hparams.h
 +++ b/src/llama-hparams.h
-@@ -396,6 +396,7 @@ struct llama_hparams {
+@@ -404,6 +404,7 @@ struct llama_hparams {
      uint32_t ple_heads_per_ngram = 0;
      uint32_t ple_conv_kernel     = 0;
      uint32_t ple_n_heads         = 0;   // (ngram_size - 1) * heads_per_ngram
@@ -23,10 +23,10 @@ index bc93fe591..df30aeb75 100644
      uint32_t ple_eos_token_id    = 0;
      // the id the PLE hash stands in at image positions; 0 makes the loader fall back to EOS
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 7acee2363..0002a3dc6 100644
+index faa80fd..e264891 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -2139,7 +2139,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
+@@ -2274,7 +2274,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
  
  bool llama_kv_cache::has_cell_ext() const {
      // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
@@ -36,7 +36,7 @@ index 7acee2363..0002a3dc6 100644
  
  void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
 diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
-index 2725c33a1..dafc1b65f 100644
+index b63df65..4835eeb 100644
 --- a/src/models/gemma4.cpp
 +++ b/src/models/gemma4.cpp
 @@ -1,5 +1,6 @@
@@ -69,8 +69,8 @@ index 2725c33a1..dafc1b65f 100644
 +    }
  }
  
- std::unique_ptr<llm_graph_context> llama_model_gemma4::build_arch_graph(const llm_graph_params & params) const {
-@@ -235,6 +246,10 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+ llama_model::memory_layers llama_model_gemma4::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+@@ -234,6 +245,10 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
      ggml_tensor * inp_prune_keep = nullptr;
      ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
  
@@ -81,7 +81,7 @@ index 2725c33a1..dafc1b65f 100644
      for (int il = 0; il < n_layer; ++il) {
          if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
              ggml_tensor * full     = inp_attn->self_attn_mask.raw;
-@@ -468,6 +483,10 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+@@ -478,6 +493,10 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
              cb(cur, "out_scaled", il);
          }
  
@@ -93,10 +93,10 @@ index 2725c33a1..dafc1b65f 100644
          cb(cur, "l_out", il);
  
 diff --git a/src/models/models.h b/src/models/models.h
-index 4c05b7d78..7c5bcf52b 100644
+index 60c9065..c956c3f 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -991,6 +991,9 @@ struct llama_model_gemma3n : public llama_model_base {
+@@ -1014,6 +1014,9 @@ struct llama_model_gemma3n : public llama_model_base {
  
  struct llama_model_gemma4 : public llama_model_base {
      llama_model_gemma4(const struct llama_model_params & params) : llama_model_base(params) {}
@@ -105,4 +105,4 @@ index 4c05b7d78..7c5bcf52b 100644
 +
      void load_arch_hparams(llama_model_loader & ml) override;
      void load_arch_tensors(llama_model_loader & ml) override;
- 
+     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;

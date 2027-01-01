@@ -7,7 +7,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 dst="${1:?usage: apply.sh /path/to/llama.cpp}"
-tested=8a57e23d6286e1865f59e324ac302cc34c3b7062
+tested=02c61cb395bddf6fd516077b73d95982cfd18b29
 
 cd "$dst"
 if [ ! -f src/models/gemma4.cpp ]; then
